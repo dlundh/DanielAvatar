@@ -20,6 +20,10 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
+                // Coming back from signing in to a connector in Terminal: pick it up.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    Task { await app.knowledge.refreshMCP() }
+                }
                 // danielavatar://talk?text=Hello — send a message from Shortcuts, scripts or tests.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])   // reuse this window for danielavatar:// links
                 .onOpenURL { url in

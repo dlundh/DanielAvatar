@@ -35,14 +35,15 @@ struct KnowledgeView: View {
             } header: { Text("Folders, documents & repositories") }
 
             Section {
-                Text("Live sources come in through Claude's connectors (MCP). They're shared with your Claude Code CLI and use your own sign-ins; nothing extra to pay for.")
+                Text("Live sources come in through Claude's connectors (MCP). They're shared with your Claude Code CLI and use your own sign-ins; nothing extra to pay for. Connectors set up in your claude.ai account only work in Claude's own apps, so add them here too.")
                     .font(.callout).foregroundStyle(.secondary)
-                ForEach(knowledge.mcpServers) { s in
+                ForEach(knowledge.mcpServers.filter { !$0.accountOnly }) { s in
                     HStack {
                         Image(systemName: s.connected ? "checkmark.circle.fill" : "exclamationmark.circle").foregroundStyle(s.connected ? .green : .orange)
                         VStack(alignment: .leading) {
-                            Text(s.name).font(.headline)
-                            Text(s.detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            Text(s.label).font(.headline)
+                            Text(s.connected ? "Signed in — the avatar can use it" : (s.needsAuth ? "Needs sign-in: click “Sign in to connectors…”, pick it, and choose Authenticate" : s.detail))
+                                .font(.caption).foregroundStyle(s.connected ? Color.secondary : Color.orange).lineLimit(2)
                         }
                         Spacer()
                         Toggle("Avatar may use", isOn: Binding(

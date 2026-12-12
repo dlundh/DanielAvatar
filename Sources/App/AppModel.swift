@@ -39,6 +39,10 @@ final class AppModel: ObservableObject {
         let eng = engine
         knowledge.store.batchEmbed = { texts in await eng.embed(texts) }
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
+        knowledge.onConnectorsChanged = { [unowned self] in
+            Diagnostics.log("Connectors for the avatar: \(self.knowledge.usableServers.map(\.name))")
+            self.talk.restartQuietly()
+        }
         if let data = try? Data(contentsOf: autoJoinFile), let saved = try? JSONDecoder().decode(AutoJoinState.self, from: data) {
             autoJoin = saved.ids
             discloseOverride = saved.disclose
@@ -96,15 +100,15 @@ final class AppModel: ObservableObject {
     func claudeOptions(model: String, prompt: String) -> ClaudeSession.Options {
         var tools = ["Read", "Grep", "Glob", "LS", "TodoWrite"]
         if settings.allowWebSearch { tools += ["WebSearch", "WebFetch"] }
-        let servers = knowledge.mcpServers.map(\.name)
-        let allowed = settings.enabledMCPServers.isEmpty ? servers : servers.filter { settings.enabledMCPServers.contains($0) }
-        tools += allowed.map { "mcp__\($0)" }
+        let servers = knowledge.usableServers
+        let allowed = settings.enabledMCPServers.isEmpty ? servers : servers.filter { settings.enabledMCPServers.contains($0.name) }
+        tools += allowed.map(\.toolPrefix)
         return ClaudeSession.Options(executable: ClaudeSession.locateCLI(preferred: settings.claudePath) ?? "/usr/local/bin/claude",
                                      model: model, systemPrompt: prompt, addDirs: knowledge.readableDirectories, allowedTools: tools)
     }
 
     var knowledgeSummary: String {
-        let servers = knowledge.mcpServers.map(\.name).filter { settings.enabledMCPServers.isEmpty || settings.enabledMCPServers.contains($0) }
+        let servers = knowledge.usableServers.filter { settings.enabledMCPServers.isEmpty || settings.enabledMCPServers.contains($0.name) }.map(\.label)
         return Persona.knowledgeSection(sources: knowledge.sources, mcpServers: servers)
     }
 
@@ -115,7 +119,7 @@ final class AppModel: ObservableObject {
         case "WebSearch", "WebFetch": return "Checking the web…"
         default:
             if name.hasPrefix("mcp__") {
-                let server = name.split(separator: "_").dropFirst(2).first.map(String.init) ?? "a connector"
+                let server = name.components(separatedBy: "__").dropFirst().first?.split(separator: "_").last.map(String.init) ?? "a connector"
                 return "Looking it up in \(server.capitalized)…"
             }
             return "Working…"

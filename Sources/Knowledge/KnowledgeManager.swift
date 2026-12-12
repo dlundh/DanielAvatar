@@ -13,12 +13,23 @@ final class KnowledgeManager: ObservableObject {
     let store = KnowledgeStore()
     private let file = Paths.support.appendingPathComponent("knowledge-sources.json")
     var claudePath: () -> String? = { nil }
+    /// Called when the set of usable connectors changes (the avatar's Claude session restarts to pick them up).
+    var onConnectorsChanged: (() -> Void)?
 
     struct MCPServer: Identifiable, Equatable {
         var id: String { name }
         let name: String
         let detail: String
         let connected: Bool
+        let needsAuth: Bool
+        /// Connectors from your claude.ai account only load in interactive Claude sessions, not for the avatar.
+        var accountOnly: Bool { name.hasPrefix("claude.ai ") }
+        /// The prefix Claude Code gives this server's tools (non-alphanumerics become "_").
+        var toolPrefix: String { "mcp__" + name.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? String($0) : "_" }.joined() }
+        var label: String {
+            if name.hasPrefix("plugin:") { return name.split(separator: ":").last.map(String.init)?.capitalized ?? name }
+            return name.replacingOccurrences(of: "claude.ai ", with: "")
+        }
     }
 
     struct Preset: Identifiable {
@@ -142,13 +153,19 @@ final class KnowledgeManager: ObservableObject {
         var list: [MCPServer] = []
         for line in r.output.split(whereSeparator: \.isNewline) {
             let s = String(line)
-            guard let colon = s.firstIndex(of: ":"), !s.hasPrefix("Checking") else { continue }
-            let name = String(s[..<colon]).trimmingCharacters(in: .whitespaces)
-            guard !name.isEmpty, !name.contains(" ") else { continue }
-            let detail = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-            list.append(MCPServer(name: name, detail: detail, connected: detail.contains("✓") || detail.localizedCaseInsensitiveContains("connected") && !detail.localizedCaseInsensitiveContains("failed")))
+            // "NAME: URL-or-command - status"; names can contain spaces and colons (claude.ai X, plugin:a:b).
+            guard !s.hasPrefix("Checking"), let sep = s.range(of: ": ") else { continue }
+            let name = String(s[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let detail = String(s[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !detail.isEmpty else { continue }
+            let connected = (detail.contains("✓") || detail.contains("✔")) || (detail.localizedCaseInsensitiveContains("connected") && !detail.localizedCaseInsensitiveContains("not"))
+            let needsAuth = detail.localizedCaseInsensitiveContains("needs authentication")
+            if detail.localizedCaseInsensitiveContains("not configured") { continue }
+            list.append(MCPServer(name: name, detail: detail, connected: connected, needsAuth: needsAuth))
         }
+        let before = Set(usableServers.map(\.name))
         mcpServers = list
+        if Set(usableServers.map(\.name)) != before { onConnectorsChanged?() }
     }
 
     func addPreset(_ p: Preset) async {
@@ -167,6 +184,9 @@ final class KnowledgeManager: ObservableObject {
     }
 
     /// Opens Terminal with Claude Code's /mcp screen, where OAuth sign-in for connectors happens.
+    /// Servers the avatar can actually use (signed in, and not account-only connectors).
+    var usableServers: [MCPServer] { mcpServers.filter { $0.connected && !$0.accountOnly } }
+
     func openMCPSignIn() {
         guard let claude = claudePath() else { return }
         let script = "tell application \"Terminal\" to do script \"cd ~ && '\(claude)' /mcp\"\ntell application \"Terminal\" to activate"
