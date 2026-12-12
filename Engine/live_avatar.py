@@ -29,6 +29,7 @@ from ampixa_talkinghead.gestures import gesture_offsets
 from ampixa_talkinghead._compositor import PutBack
 from ampixa_talkinghead.ops.audio2motion import Audio2Motion, _cvt_LP_motion_info
 from ampixa_talkinghead.ops.condition_handler import ConditionHandler
+from ampixa_talkinghead.ops import motion_stitch as _msmod
 from ampixa_talkinghead.ops.motion_stitch import MotionStitch
 
 log = logging.getLogger("live")
@@ -74,6 +75,33 @@ def poses_from_range(r):
         "look_center": {},
     }
 CONTEXT = 25         # left audio context for audio features (frames)
+
+# --- natural behaviour ---
+# Lip keypoints in the 21-point implicit face model (same indices the model uses internally).
+_LIP = [6, 12, 14, 17, 19, 20]
+_LIP_MASK = np.zeros((21, 3), dtype=np.float32)
+_LIP_MASK[_LIP] = 1
+_LIP_MASK = _LIP_MASK.reshape(1, -1)
+
+
+def _lip_blend(x_d_info, x_s_info, alpha):
+    """Moves only the lips toward the source photo (recorded with the mouth closed): alpha 1 = as the
+    model drives them, 0 = closed and relaxed. The packaged version blended the whole face."""
+    a = 1 - (1 - alpha) * _LIP_MASK
+    x_d_info["exp"] = x_d_info["exp"] * a + x_s_info["exp"] * (1 - a)
+    return x_d_info
+
+
+_msmod.ctrl_vad = _lip_blend
+
+# A blink, frame by frame at 25 fps, as steps of the model's own blink template (15 eyelid offsets, 0 = open,
+# 6-7 = closed): a quick close, a brief hold, a slower open — about 0.35 s, like a real blink. The packaged
+# player stepped through the template once per *rendered* frame, so with skipped frames a blink dragged on
+# for over a second and the app blended it into a slow fade.
+BLINK_SEQ = [5, 6, 7, 7, 8, 9, 10, 11, 13]
+LIP_GAIN = 0.9          # mouth movement strength while speaking (1 = model as is; a touch less looks natural)
+SPEECH_RMS = 0.012      # audio level above which a frame counts as speech
+IDLE_POSE_GAIN = 0.55   # head motion while listening, relative to speaking: people hold still when they listen
 
 
 class LiveAvatar:
@@ -141,6 +169,15 @@ class LiveAvatar:
         self.moves = []          # (start_frame, per-frame offset dicts)
         self.last_pose_frame = None
 
+        # natural behaviour: scheduled blinks (drive the model's eye-openness input), closed mouth in silence,
+        # quieter head while listening
+        self.rng = np.random.default_rng(int(time.time() * 1000) % 2**31)
+        self.blinks = []            # start frames, ascending
+        self._next_blink = int(1.2 * FPS)
+        self.pose_gain = IDLE_POSE_GAIN
+        self.head_motion = float(head_motion)
+        self.rms = np.zeros(0, dtype=np.float32)   # per-frame audio level cache
+
         self.out_q = queue.Queue(maxsize=16)
         self.client = None
 
@@ -187,6 +224,10 @@ class LiveAvatar:
             self.audio[start:end] = wav
             self.speech_end_sample = end
             self.speech_end = int(np.ceil(end / HOP25))
+            self.rms = self.rms[: start // HOP25]     # recompute levels from here on
+            # People tend to blink as they finish a phrase.
+            if len(wav) > SR and self.rng.random() < 0.6:
+                self._add_blink(self.speech_end + int(self.rng.integers(-3, 4)))
             return {"start_time": self.t0 + start / SR, "start_frame": start // HOP25,
                     "frames": int(np.ceil(len(wav) / HOP25)), "contiguous": contiguous}
 
@@ -198,6 +239,83 @@ class LiveAvatar:
                 self.audio[cut:] = 0
             self.speech_end_sample = min(self.speech_end_sample, cut)
             self.speech_end = int(np.ceil(self.speech_end_sample / HOP25))
+            self.rms = self.rms[: cut // HOP25]
+
+    # ---------- natural behaviour ----------
+
+    def _add_blink(self, f):
+        """Adds a blink at frame f unless one is already close by (motion before f may be final)."""
+        if f <= self.last_rendered + MIN_LEAD:
+            return
+        if any(abs(b - f) < 2 * FPS for b in self.blinks):
+            return
+        self.blinks.append(f)
+        self.blinks.sort()
+
+    def _schedule_blinks(self, upto):
+        """Keeps random blinks scheduled ahead of the motion model: every 2-6 s, sometimes a double blink."""
+        while self._next_blink < upto:
+            f = self._next_blink
+            if f > self.last_rendered + MIN_LEAD and not any(abs(b - f) < FPS for b in self.blinks):
+                self.blinks.append(f)
+                if self.rng.random() < 0.12:
+                    self.blinks.append(f + len(BLINK_SEQ) + 2)   # double blink
+                self.blinks.sort()
+            self._next_blink = f + int(FPS * float(np.clip(self.rng.gamma(4.0, 0.95), 2.0, 7.0)))
+        horizon = self.last_rendered - 2 * FPS
+        self.blinks = [b for b in self.blinks if b > horizon]
+
+    def _blink_step(self, k):
+        """Blink-template step for frame k (0 = eyes open)."""
+        for b in self.blinks:
+            if b <= k < b + len(BLINK_SEQ):
+                return BLINK_SEQ[k - b]
+        return 0
+
+    def _blink_frames(self, lo, hi):
+        """Frames in [lo, hi) that belong to a blink; these are always rendered, never skipped or blended."""
+        out = set()
+        for b in self.blinks:
+            for j in range(b - 1, b + len(BLINK_SEQ)):
+                if lo <= j < hi:
+                    out.add(j)
+        return out
+
+    def _level(self, k):
+        """Audio level of frame k (cached)."""
+        n = len(self.rms)
+        if k >= n:
+            hi = k + 64
+            seg = self.audio[n * HOP25: hi * HOP25]
+            m = len(seg) // HOP25
+            lv = np.sqrt(np.mean(seg[: m * HOP25].reshape(m, HOP25) ** 2, axis=1)) if m else np.zeros(0)
+            self.rms = np.concatenate([self.rms, lv.astype(np.float32)])
+            if k >= len(self.rms):
+                return 0.0
+        return float(self.rms[k]) if k >= 0 else 0.0
+
+    def _mouth_alpha(self, k):
+        """How much the model may move the lips at frame k: 1 around speech, easing to 0 (mouth closed)
+        within ~0.25 s after speech and opening ~0.1 s before it."""
+        best = 0.0
+        with self.lock:
+            for j in range(k - 6, k + 4):
+                if self._level(j) > SPEECH_RMS:
+                    w = 1 - (k - j) / 7 if j <= k else 1 - (j - k) / 4
+                    best = max(best, w)
+        return best
+
+    def _behaviour_for(self, k, steps):
+        """Per-frame controls: lip openness and head-motion strength."""
+        mouth = self._mouth_alpha(k)
+        target = 1.0 if mouth > 0 or self.speech_end > k - FPS else IDLE_POSE_GAIN
+        a = 1 - (1 - 0.06) ** steps          # ~0.7 s to ease between listening and speaking
+        self.pose_gain += (target - self.pose_gain) * a
+        out = {"pose_gain": self.head_motion * self.pose_gain}
+        lip = mouth * LIP_GAIN
+        if lip < 0.999:
+            out["vad_alpha"] = max(0.0, lip)
+        return out
 
     # ---------- body language ----------
 
@@ -274,6 +392,8 @@ class LiveAvatar:
             a0 = max(0, f0 - CONTEXT)
             wav = self.audio[a0 * HOP25:f1 * HOP25].copy()
         feat = av._audio_features(wav, f1 - a0)[f0 - a0:]
+        with self.lock:
+            self._schedule_blinks(f1 + STEP)
         cond = self.ch(feat, f0)[None]
         if self.res is None:
             self.res = self.a2m(cond, None)
@@ -337,7 +457,16 @@ class LiveAvatar:
                 first = max(self.last_rendered + stride, p + MIN_LEAD)
                 if first % stride:
                     first += stride - first % stride
-                ids = [first + j * stride for j in range(batch)]
+                # Blinks are rendered frame by frame (a blink blended between two frames looks like a fade).
+                lo = max(self.last_rendered + 1, p + MIN_LEAD)
+                with self.lock:
+                    dense = self._blink_frames(lo, first + batch * stride + 1)
+                ids = []
+                k = min([first] + sorted(dense)[:1])
+                while len(ids) < batch:
+                    if k in dense or (k >= first and k % stride == 0):
+                        ids.append(k)
+                    k += 1
                 if first > p + RENDER_LEAD or ids[-1] >= final_limit:
                     time.sleep(0.004)
                     continue
@@ -345,7 +474,18 @@ class LiveAvatar:
                 if skipped > 0 and self.last_rendered >= 0:
                     self.stats["skipped"] += skipped
                 t = time.perf_counter()
-                kp = [self.ms(x_s, self._motion_at(k), **self._pose_for(k)) for k in ids]
+                kp = []
+                prev = self.last_rendered
+                for k in ids:
+                    ctl = self._pose_for(k)
+                    ctl.update(self._behaviour_for(k, max(1, k - prev)))
+                    prev = k
+                    with self.lock:
+                        step = self._blink_step(k)
+                    if self.ms.delta_eye_arr is not None:
+                        self.ms.delta_eye_idx_list = [step]   # drive the blink by frame, not by render call
+                        self.ms.idx = 0
+                    kp.append(self.ms(x_s, self._motion_at(k), **ctl))
                 imgs = self.render([f_s0] * len(ids), np.concatenate([k[0] for k in kp]).astype(np.float32),
                                    np.concatenate([k[1] for k in kp]).astype(np.float32))
                 dt = (time.perf_counter() - t) * 1000 / len(ids)
