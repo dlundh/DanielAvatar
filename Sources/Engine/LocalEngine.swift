@@ -300,6 +300,8 @@ final class LocalEngine: ObservableObject {
         return r["id"] as? String ?? id
     }
 
+    func trainCancel(id: String?) async { _ = try? await post("/train/cancel", id.map { ["id": $0] } ?? [:], timeout: 5) }
+
     func trainStatus(id: String) async throws -> [String: Any] { try await post("/train/status", ["id": id], timeout: 5) }
 
     /// Combines all processed sessions into the motion library (and reloads it into the live avatar).

@@ -69,7 +69,7 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     func prepareCamera() -> Bool {
         if !session.inputs.isEmpty {
             let s = session
-            if !s.isRunning { DispatchQueue.global(qos: .userInitiated).async { s.startRunning() } }
+            if !s.isRunning { CameraControl.start(s) }
             return true
         }
         guard let cam = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external], mediaType: .video, position: .unspecified)
@@ -84,14 +84,14 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         if session.canAddOutput(movieOutput) { session.addOutput(movieOutput) }
         session.commitConfiguration()
         let s = session
-        DispatchQueue.global(qos: .userInitiated).async { s.startRunning() }
+        CameraControl.start(s)
         return true
     }
 
     func stopCamera() {
         cameraLive = false
         let s = session
-        DispatchQueue.global(qos: .userInitiated).async { s.stopRunning() }
+        CameraControl.stop(s)
     }
 
     func record(completion: @escaping (URL?) -> Void) async {
@@ -373,10 +373,13 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     }
 }
 
-/// Live camera preview for the Face Lab.
+/// Live camera preview for the Face Lab and Training.
 struct CameraPreview: NSViewRepresentable {
     let session: AVCaptureSession
+    @MainActor static var onScreen = 0
+
     func makeNSView(context: Context) -> NSView {
+        Self.onScreen += 1
         let v = NSView()
         v.wantsLayer = true
         let layer = AVCaptureVideoPreviewLayer(session: session)
@@ -387,4 +390,29 @@ struct CameraPreview: NSViewRepresentable {
         return v
     }
     func updateNSView(_ nsView: NSView, context: Context) {}
+    static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
+        (nsView.layer as? AVCaptureVideoPreviewLayer)?.session = nil
+        onScreen = max(0, onScreen - 1)
+    }
+}
+
+/// Starts and stops capture sessions safely.
+///
+/// Stopping a session while its preview layer is being torn down on the main thread deadlocks AVFoundation:
+/// the movie output waits for the main thread, which waits for the session. So the preview is always removed
+/// first, and the session is stopped on its own queue only once no preview is on screen.
+enum CameraControl {
+    static let queue = DispatchQueue(label: "DanielAvatar.camera")
+
+    static func start(_ session: AVCaptureSession) {
+        queue.async { if !session.isRunning { session.startRunning() } }
+    }
+
+    @MainActor static func stop(_ session: AVCaptureSession) {
+        Task { @MainActor in
+            for _ in 0..<40 where CameraPreview.onScreen > 0 { try? await Task.sleep(for: .milliseconds(50)) }
+            try? await Task.sleep(for: .milliseconds(150))
+            queue.async { if session.isRunning { session.stopRunning() } }
+        }
+    }
 }

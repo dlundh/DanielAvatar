@@ -18,6 +18,7 @@ struct TrainingView: View {
             if studio.recordingKind != nil {
                 RecordingPanel()
             } else {
+                LearningCard()
                 learnedSection
                 suggestionsSection
                 sessionsSection
@@ -153,6 +154,97 @@ struct TrainingView: View {
     }
 }
 
+/// Shows, in plain terms, what the Mac is learning right now and when it will be done.
+struct LearningCard: View {
+    @EnvironmentObject var studio: TrainingStudio
+
+    var body: some View {
+        if let a = studio.activity {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Image(systemName: "brain.head.profile").font(.title2).foregroundStyle(.tint)
+                            .symbolEffect(.pulse, options: .repeating)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Learning from “\(a.title)”").font(.headline)
+                            Text(a.stage).font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("\(Int((a.progress * 100).rounded()))%").font(.title2.monospacedDigit().weight(.semibold))
+                    }
+                    ProgressView(value: a.progress).progressViewStyle(.linear).tint(.accentColor)
+                    HStack {
+                        if let eta = a.eta { Label("This recording: \(TrainingStudio.clock(eta)) left", systemImage: "clock") }
+                        if a.queuedAfter > 0 { Text("· then \(a.queuedAfter) more") }
+                        Spacer()
+                        if let total = a.totalETA {
+                            Text("Your Mac is free again in \(TrainingStudio.clock(total))").fontWeight(.medium)
+                        }
+                    }
+                    .font(.callout)
+                    HStack {
+                        Text("This runs in the background at low priority. The app stays usable; the Mac may feel a little slower until it finishes.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { studio.pause() } label: { Label("Pause learning", systemImage: "pause.fill") }
+                    }
+                }
+                .padding(.vertical, 4)
+            } header: { Text("Learning now") }
+        } else if studio.paused {
+            Section {
+                HStack {
+                    Image(systemName: "pause.circle").font(.title2).foregroundStyle(.orange)
+                    VStack(alignment: .leading) {
+                        Text("Learning is paused").font(.headline)
+                        Text("\(TrainingStudio.minutes(studio.pendingSeconds)) of recordings are waiting. Your Mac is free.").font(.callout).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button { studio.resume() } label: { Label("Resume", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
+                }
+            } header: { Text("Learning now") }
+        } else if !studio.sessions.isEmpty, studio.sessions.allSatisfy({ $0.state == "done" || $0.state == "failed" || $0.excluded }) {
+            Section {
+                Label("All your recordings are learned and in use. Your Mac isn't doing any extra work.", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green)
+            } header: { Text("Learning now") }
+        }
+    }
+}
+
+/// Compact progress for the sidebar, visible from every section.
+struct LearningBadge: View {
+    @EnvironmentObject var studio: TrainingStudio
+    var body: some View {
+        if let a = studio.activity {
+            HStack(spacing: 4) {
+                ProgressView(value: a.progress).progressViewStyle(.circular).controlSize(.mini)
+                Text("\(Int((a.progress * 100).rounded()))%").font(.caption2.monospacedDigit())
+            }
+            .help("Learning from your recordings — free again in \(a.totalETA.map { TrainingStudio.clock($0) } ?? "a few minutes")")
+        } else if studio.paused {
+            Image(systemName: "pause.circle").font(.caption).foregroundStyle(.orange).help("Learning is paused")
+        }
+    }
+}
+
+/// A strip under the sidebar while the Mac is learning, so it's clear from anywhere why it's busy.
+struct LearningFooter: View {
+    @EnvironmentObject var studio: TrainingStudio
+    var body: some View {
+        if let a = studio.activity {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Learning from your recordings").font(.caption.weight(.semibold))
+                ProgressView(value: a.progress)
+                Text(a.totalETA.map { "Free again in \(TrainingStudio.clock($0))" } ?? "Working…").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(10)
+            .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+            .padding(10)
+        }
+    }
+}
+
 /// Placeholder document for the exporter (the zip is written by `zip` once a location is chosen).
 private struct EmptyZip: FileDocument {
     static var readableContentTypes: [UTType] { [.zip] }
@@ -198,8 +290,12 @@ private struct SessionRow: View {
     private var details: String {
         let s = session
         switch s.state {
-        case "queued": return "Waiting to be processed"
-        case "processing": return "Learning from it… (takes about 2–3× the recording's length while the avatar is running)"
+        case "queued": return studio.paused ? "Waiting — learning is paused" : "Waiting its turn" + (s.duration.map { " · \(TrainingStudio.minutes($0)) recording" } ?? "")
+        case "processing":
+            if let a = studio.activity, a.sessionID == s.id {
+                return "Learning from it… \(Int((a.progress * 100).rounded()))%" + (a.eta.map { " · \(TrainingStudio.clock($0)) left" } ?? "")
+            }
+            return "Learning from it…"
         case "failed": return "Couldn't use it: \(s.error ?? "unknown error")"
         default:
             var parts: [String] = []

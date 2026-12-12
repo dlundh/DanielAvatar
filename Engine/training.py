@@ -92,9 +92,11 @@ def extract(video, out_dir, kind="mixed", segments=None, progress=None, kw=None)
     wav = _audio(video)
     reader = imageio.get_reader(video, "ffmpeg", fps=FPS, output_params=["-vf", "scale='min(960,iw)':-2"])
     try:
-        n_est = int(reader.count_frames()) if hasattr(reader, "count_frames") else 0
+        n_est = int(float(reader.get_meta_data().get("duration") or 0) * FPS)
     except Exception:
         n_est = 0
+    if progress:
+        progress(0, n_est)
     rows, valid = [], []
     face = FaceLandmarks()
     lmk = None
@@ -119,7 +121,7 @@ def extract(video, out_dir, kind="mixed", segments=None, progress=None, kw=None)
                          np.asarray(m["t"], dtype=np.float32).reshape(-1)[:3],
                          float(np.asarray(m["scale"]).reshape(-1)[0])))
             valid.append(bool(ok))
-            if progress and j % 25 == 0:
+            if progress and j % 10 == 0:
                 progress(j, n_est)
     finally:
         reader.close()
@@ -373,3 +375,18 @@ class MotionLibrary:
         # lips stay audio-driven and blinks stay frame-accurate; everything else is the owner's own motion
         exp *= (1 - LIP_MASK) * (1 - EYE_MASK)
         return pose, exp, lips
+
+
+if __name__ == "__main__":
+    # Run as a separate low-priority process by the engine: one JSON job on argv, progress as JSON lines.
+    import sys
+    job = json.loads(sys.argv[1])
+
+    def _progress(i, n):
+        print(json.dumps({"frame": i, "total": n}), flush=True)
+    try:
+        out = extract(job["video"], job["out"], kind=job.get("kind", "mixed"), segments=job.get("segments"), progress=_progress)
+        print(json.dumps({"summary": out}), flush=True)
+    except Exception as exc:
+        print(json.dumps({"error": f"{type(exc).__name__}: {exc}"}), flush=True)
+        sys.exit(1)

@@ -88,6 +88,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
         var excluded = false
         var usedForVoice = false
         var progress: Double? = nil
+        var duration: Double? = nil       // length of the recording (for time estimates)
 
         var folder: URL { Paths.training.appendingPathComponent(id, isDirectory: true) }
         var media: URL { folder.appendingPathComponent(file) }
@@ -105,6 +106,22 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
         var blinksPerMinute: Double?
         var built: Date?
     }
+
+    /// What the Mac is busy learning right now, for the progress display.
+    struct Activity: Equatable {
+        var sessionID: String
+        var title: String
+        var progress: Double          // 0...1 of the current recording
+        var eta: Double?              // seconds left for the current recording
+        var queuedAfter: Int          // recordings waiting after this one
+        var totalETA: Double?         // seconds until the Mac is free again
+        var stage: String
+    }
+
+    @Published private(set) var activity: Activity?
+    @Published private(set) var paused = false
+    /// Frames per second the Mac processes (learned from the last job; ~10 is typical while the avatar runs).
+    private var rate: Double = UserDefaults.standard.double(forKey: "trainingRate") > 0 ? UserDefaults.standard.double(forKey: "trainingRate") : 10
 
     @Published private(set) var sessions: [Session] = []
     @Published private(set) var library: Library?
@@ -243,7 +260,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
             captureSession.commitConfiguration()
         }
         let s = captureSession
-        if !s.isRunning { DispatchQueue.global(qos: .userInitiated).async { s.startRunning() } }
+        if !s.isRunning { CameraControl.start(s) }
         for _ in 0..<60 where !captureSession.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
         guard captureSession.isRunning else {
             status = "The camera didn't start. Close other apps using it (Teams, Zoom, FaceTime) and try again."
@@ -344,7 +361,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
     private func stopCamera() {
         cameraLive = false
         let s = captureSession
-        DispatchQueue.global(qos: .userInitiated).async { s.stopRunning() }
+        CameraControl.stop(s)
     }
 
     nonisolated func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
@@ -360,8 +377,9 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
             }
             self.pendingID = nil
             let segs = self.segments.filter { $0.end - $0.start > 0.5 && !$0.label.isEmpty }
-            let s = Session(id: id, kind: kind, title: "\(kind.title) session", created: Date(), file: url.lastPathComponent,
+            var s = Session(id: id, kind: kind, title: "\(kind.title) session", created: Date(), file: url.lastPathComponent,
                             segments: segs, consent: Self.consentText)
+            s.duration = self.elapsed
             self.save(s)
             self.status = "Saved. Learning from it in the background…"
             self.reload()
@@ -389,6 +407,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
             }
             var s = Session(id: id, kind: .imported, title: url.deletingPathExtension().lastPathComponent, created: Date(), file: name,
                             originalName: url.lastPathComponent, consent: Self.consentText, importAs: kindHint)
+            s.duration = Self.mediaDuration(folder.appendingPathComponent(name))
             if !s.isVideo { s.state = "voice-only"; s.importAs = "voice" }
             else if kindHint == "voice" { s.importAs = "talking" }   // a video still teaches motion; its speech feeds the voice
             save(s)
@@ -421,32 +440,39 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
 
     // MARK: processing
 
-    /// Sends anything not yet processed to the engine, one at a time, then rebuilds the motion library.
+    /// Sends anything not yet processed to the engine, one at a time, putting each to use as soon as it's ready.
     func processPending() {
-        guard poller == nil else { return }
+        guard poller == nil, !paused else { return }
         poller = Task { @MainActor [weak self] in
-            defer { self?.poller = nil }
+            defer { self?.poller = nil; self?.activity = nil }
             guard let self, let engine = self.engine else { return }
             var changed = false
-            while let s = self.sessions.first(where: { ($0.state == "queued" || $0.state == "processing") && !$0.excluded && $0.isVideo }) {
+            while !self.paused, let s = self.pendingVideos.first {
                 var cur = s
                 do {
                     cur.state = "processing"
                     cur.progress = 0
                     self.save(cur)
                     self.reload()
+                    self.updateActivity(cur, progress: 0, eta: nil, stage: "Starting…")
                     let kind = s.kind == .imported ? (s.importAs ?? "mixed") : s.kind.engineKind
                     let segs: [[String: Any]] = s.segments.map { ["start": $0.start, "end": $0.end, "label": $0.label] }
                     let jid = try await engine.trainProcess(id: s.id, video: s.media, out: s.folder, kind: kind, segments: segs)
                     while true {
-                        try await Task.sleep(for: .seconds(2))
+                        try await Task.sleep(for: .seconds(1))
+                        if self.paused { break }
                         let st = try await engine.trainStatus(id: jid)
                         let state = st["state"] as? String ?? "unknown"
+                        if let r = st["rate"] as? Double, r > 0 {
+                            self.rate = r
+                            UserDefaults.standard.set(r, forKey: "trainingRate")
+                        }
                         if state == "done" {
                             let sum = st["summary"] as? [String: Any] ?? [:]
                             cur.state = "done"
                             cur.progress = nil
                             cur.seconds = sum["seconds"] as? Double
+                            cur.duration = cur.duration ?? cur.seconds
                             cur.speakingSeconds = sum["speaking_seconds"] as? Double
                             cur.voiceSeconds = sum["voice_seconds"] as? Double
                             cur.faceShare = sum["face_share"] as? Double
@@ -458,15 +484,22 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
                                 self.onVoiceMaterial?(done)
                             }
                             break
-                        } else if state == "failed" || state == "unknown" {
-                            cur.state = "failed"
+                        } else if state == "failed" || state == "unknown" || state == "cancelled" {
+                            cur.state = state == "cancelled" ? "queued" : "failed"
                             cur.progress = nil
-                            cur.error = st["error"] as? String ?? "The engine lost track of this job. Try again."
+                            if state != "cancelled" { cur.error = st["error"] as? String ?? "The engine lost track of this job. Try again." }
                             break
-                        } else if let p = st["progress"] as? Double, p != cur.progress {
-                            cur.progress = p
-                            self.save(cur)
-                            self.reload()
+                        } else {
+                            let p = st["progress"] as? Double ?? 0
+                            let total = st["total"] as? Double ?? Double(st["total"] as? Int ?? 0)
+                            if cur.duration == nil, total > 0 { cur.duration = total / 25 }
+                            let eta = st["eta"] as? Double
+                            self.updateActivity(cur, progress: p, eta: eta, stage: st["stage"] as? String ?? "Learning your movement")
+                            if abs((cur.progress ?? 0) - p) >= 0.02 {
+                                cur.progress = p
+                                self.save(cur)
+                                self.reload()
+                            }
                         }
                     }
                 } catch {
@@ -478,13 +511,65 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
                     self.status = "Waiting for the local AI engine to process your recordings…"
                     return
                 }
+                if self.paused {
+                    cur.state = "queued"
+                    cur.progress = nil
+                }
                 self.save(cur)
                 self.reload()
                 // Put each recording to use as soon as it's ready, rather than after the whole queue.
-                if cur.state == "done" { await self.rebuild(); changed = false }
+                if cur.state == "done" {
+                    self.updateActivity(cur, progress: 1, eta: 0, stage: "Updating your avatar…")
+                    await self.rebuild()
+                    changed = false
+                }
             }
-            if changed || self.library == nil { await self.rebuild() }
+            if changed || (self.library == nil && !self.paused) { await self.rebuild() }
         }
+    }
+
+    private var pendingVideos: [Session] {
+        sessions.filter { ($0.state == "queued" || $0.state == "processing") && !$0.excluded && $0.isVideo }
+            .sorted { $0.created < $1.created }
+    }
+
+    private func updateActivity(_ s: Session, progress: Double, eta: Double?, stage: String) {
+        let waiting = pendingVideos.filter { $0.id != s.id }
+        let thisETA = eta ?? (s.duration.map { $0 * 25 * (1 - progress) / rate + 4 })
+        let rest = waiting.reduce(0.0) { $0 + ($1.duration ?? 90) * 25 / rate + 8 }
+        activity = Activity(sessionID: s.id, title: s.title, progress: progress, eta: thisETA, queuedAfter: waiting.count,
+                            totalETA: thisETA.map { $0 + rest + 5 }, stage: stage)
+    }
+
+    /// Frees the Mac now; the remaining recordings wait until `resume()`.
+    func pause() {
+        paused = true
+        let id = activity?.sessionID
+        activity = nil
+        Task { await engine?.trainCancel(id: id) }
+        status = "Learning paused. Your recordings are safe and will be used when you resume."
+    }
+
+    func resume() {
+        paused = false
+        status = ""
+        processPending()
+    }
+
+    /// Seconds of recordings not yet learned from.
+    var pendingSeconds: Double { pendingVideos.reduce(0) { $0 + ($1.duration ?? 0) } }
+
+    static func mediaDuration(_ url: URL) -> Double? {
+        let asset = AVURLAsset(url: url)
+        let d = CMTimeGetSeconds(asset.duration)
+        return d.isFinite && d > 0 ? d : nil
+    }
+
+    static func clock(_ seconds: Double) -> String {
+        let s = max(0, Int(seconds.rounded()))
+        if s < 60 { return "less than a minute" }
+        let m = Int((Double(s) / 60).rounded(.up))
+        return m == 1 ? "about 1 minute" : "about \(m) minutes"
     }
 
     func rebuild() async {
@@ -505,6 +590,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
     }
 
     func retry(_ s: Session) {
+        paused = false
         var s = s
         s.state = "queued"
         s.error = nil

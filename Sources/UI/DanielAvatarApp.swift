@@ -75,6 +75,7 @@ struct RootView: View {
                 HStack {
                     Label(s.rawValue, systemImage: s.icon)
                     Spacer()
+                    if s == .training { LearningBadge() }
                     if s == .console, agent.isActive {
                         Circle().fill(.red).frame(width: 8, height: 8)
                     }
@@ -85,6 +86,7 @@ struct RootView: View {
                 }
                 .tag(s)
             }
+            .safeAreaInset(edge: .bottom) { LearningFooter() }
             .navigationSplitViewColumnWidth(min: 190, ideal: 210)
         } detail: {
             Group {

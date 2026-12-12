@@ -428,11 +428,14 @@ def live_library(body):
 
 # ---------- training: learning from the owner's recordings ----------
 
-TRAIN = {"jobs": {}, "lock": threading.Lock(), "queue": [], "worker": None}
+TRAIN = {"jobs": {}, "lock": threading.Lock(), "queue": [], "worker": None, "proc": None}
 
 
 def _train_worker():
-    import training
+    """Processes queued recordings one at a time in a separate, lower-priority process, so the live avatar and
+    the rest of the Mac stay responsive, and all of its memory is returned when it finishes."""
+    import subprocess
+    here = os.path.dirname(os.path.abspath(__file__))
     while True:
         with TRAIN["lock"]:
             if not TRAIN["queue"]:
@@ -440,18 +443,50 @@ def _train_worker():
                 return
             job = TRAIN["queue"].pop(0)
         st = TRAIN["jobs"][job["id"]]
-        st.update(state="processing", started=time.time())
-
-        def progress(i, n, st=st):
-            st["frames"] = i
-            st["progress"] = round(i / n, 3) if n else None
+        if st.get("state") == "cancelled":
+            continue
+        st.update(state="processing", started=time.time(), frames=0, total=0, progress=0.0, eta=None, stage="Reading your recording")
+        arg = json.dumps({k: job.get(k) for k in ("video", "out", "kind", "segments")})
+        cmd = [sys.executable, os.path.join(here, "training.py"), arg]
+        if os.path.exists("/usr/sbin/taskpolicy"):
+            cmd = ["/usr/sbin/taskpolicy", "-c", "utility"] + cmd
+        env = dict(os.environ, OMP_NUM_THREADS="3")
         try:
-            st["summary"] = training.extract(job["video"], job["out"], kind=job.get("kind", "mixed"),
-                                             segments=job.get("segments"), progress=progress)
-            st["state"] = "done"
+            proc = subprocess.Popen(cmd, cwd=here, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
         except Exception as exc:
-            traceback.print_exc()
-            st.update(state="failed", error=f"{type(exc).__name__}: {exc}")
+            st.update(state="failed", error=f"couldn't start: {exc}")
+            continue
+        TRAIN["proc"] = (job["id"], proc)
+        first = None
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if "frame" in msg:
+                i, n = int(msg["frame"]), int(msg["total"] or 0)
+                now = time.time()
+                st.update(frames=i, total=n, stage="Learning your movement")
+                if n:
+                    st["progress"] = round(min(0.99, i / n), 3)
+                if first is None:
+                    first = (i, now)
+                elif now - first[1] > 3 and i > first[0]:
+                    st["rate"] = round((i - first[0]) / (now - first[1]), 2)   # frames per second, averaged
+                    if n:
+                        st["eta"] = round((n - i) / st["rate"] + 4, 1)       # + saving and voice extraction
+            elif "summary" in msg:
+                st["summary"] = msg["summary"]
+            elif "error" in msg:
+                st["error"] = msg["error"]
+        proc.wait()
+        TRAIN["proc"] = None
+        if st.get("state") == "cancelled":
+            continue
+        if proc.returncode == 0 and st.get("summary"):
+            st.update(state="done", progress=1.0, eta=0)
+        else:
+            st.update(state="failed", error=st.get("error") or f"processing stopped (code {proc.returncode})")
         st["finished"] = time.time()
 
 
@@ -459,12 +494,32 @@ def train_process(body):
     """Queues a recording for processing (runs in the background; poll /train/status)."""
     jid = body.get("id") or str(int(time.time() * 1000))
     with TRAIN["lock"]:
+        cur = TRAIN["jobs"].get(jid)
+        if cur and cur.get("state") in ("queued", "processing"):
+            return cur
         TRAIN["jobs"][jid] = {"id": jid, "state": "queued", "out": body["out"]}
         TRAIN["queue"].append({**body, "id": jid})
         if TRAIN["worker"] is None:
             TRAIN["worker"] = threading.Thread(target=_train_worker, daemon=True)
             TRAIN["worker"].start()
     return {"id": jid, "state": "queued"}
+
+
+def train_cancel(body):
+    """Stops processing a recording (it can be queued again later)."""
+    jid = body.get("id")
+    with TRAIN["lock"]:
+        TRAIN["queue"] = [j for j in TRAIN["queue"] if jid and j["id"] != jid] if jid else []
+        for j in TRAIN["jobs"].values():
+            if (not jid or j["id"] == jid) and j.get("state") in ("queued", "processing"):
+                j["state"] = "cancelled"
+        cur = TRAIN["proc"]
+    if cur is not None and (not jid or cur[0] == jid):
+        try:
+            cur[1].terminate()
+        except Exception:
+            pass
+    return {"ok": True}
 
 
 def train_status(body):
@@ -527,6 +582,7 @@ ROUTES = {
     "/live/library": live_library,
     "/train/process": train_process,
     "/train/status": train_status,
+    "/train/cancel": train_cancel,
     "/train/build": train_build,
     "/health": health,
     "/voice/say": voice_say,
@@ -581,7 +637,20 @@ class Handler(BaseHTTPRequestHandler):
         self._handle(body)
 
 
+def _shutdown(signum, _frame):
+    cur = TRAIN.get("proc")
+    if cur is not None:
+        try:
+            cur[1].terminate()   # don't leave a learning job running after the app quits
+        except Exception:
+            pass
+    sys.exit(0)
+
+
 def main():
+    import signal
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
     _mlx_trim()
     port = int(os.environ.get("DA_ENGINE_PORT", "47811"))
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
