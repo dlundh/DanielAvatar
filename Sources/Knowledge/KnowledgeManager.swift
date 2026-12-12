@@ -117,15 +117,16 @@ final class KnowledgeManager: ObservableObject {
         }.value
         src.chunkCount = n
         src.lastIndexed = Date()
+        Diagnostics.log("Indexed \(src.name): \(n) passages — \(status)")
         if let j = sources.firstIndex(where: { $0.id == id }) { sources[j] = src }
         save()
         busy = false
     }
 
-    func reindexAll() async { for s in sources { await reindex(s.id) } }
+    func reindexAll() async { for s in sources where s.enabled { await reindex(s.id) } }
 
-    func context(for query: String) -> String {
-        KnowledgeStore.contextBlock(store.search(query, sources: sources))
+    func context(for query: String) async -> String {
+        KnowledgeStore.contextBlock(await store.search(query, sources: sources))
     }
 
     /// Folders Claude may read directly (enabled sources; documents contribute their folder).

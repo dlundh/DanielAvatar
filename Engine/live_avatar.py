@@ -25,6 +25,7 @@ import numpy as np
 
 from ampixa_talkinghead import renderers
 from ampixa_talkinghead.avatar import Avatar, FPS, SR, HOP25, _emotion, _TorchOneStepMotion
+from ampixa_talkinghead.gestures import gesture_offsets
 from ampixa_talkinghead._compositor import PutBack
 from ampixa_talkinghead.ops.audio2motion import Audio2Motion, _cvt_LP_motion_info
 from ampixa_talkinghead.ops.condition_handler import ConditionHandler
@@ -37,11 +38,47 @@ STEP = 10            # new frames per motion step (online mode)
 FINAL_LAG = 12       # frames at the end of the motion buffer that can still be smoothed; render behind them
 MIN_LEAD = 9         # never start rendering a frame due sooner than this (a batch takes ~0.2 s)
 RENDER_LEAD = 18     # don't render further ahead than this
+
+# Head poses the avatar can hold (degrees; yaw < 0 turns to its left, pitch < 0 looks up).
+POSES = {
+    "look_left": {"yaw": -11.0}, "look_right": {"yaw": 11.0},
+    "look_up": {"pitch": -8.0}, "look_down": {"pitch": 8.0},
+    "look_up_left": {"yaw": -8.0, "pitch": -6.0}, "look_up_right": {"yaw": 8.0, "pitch": -6.0},
+    "tilt_left": {"roll": -10.0}, "tilt_right": {"roll": 10.0},
+    "look_center": {},
+}
+MOVES = {"nod": ("nod", 0.9, 9.0), "double_nod": ("double_nod", 1.2, 8.0), "shake": ("shake", 1.2, 11.0)}
+EMOTION_NAMES = ("angry", "disgust", "fear", "happy", "neutral", "sad", "surprise", "contempt")
+HOLD_SECONDS = 7.0   # a pose drifts back to the camera after this unless asked to hold
+MODEL_LIMITS = {"yaw": 15.0, "pitch": 11.0, "roll": 12.0}   # beyond this the single-photo warp smears
+
+
+def poses_from_range(r):
+    """Uses the owner's own measured movement (Face Lab) instead of guessed angles, within what the model
+    can render cleanly. Returns POSES-shaped dict, or None to keep the defaults."""
+    if not r:
+        return None
+    def c(v, lim, lo=3.0):
+        return float(min(lim, max(lo, v)))
+    yaw = c(r.get("yaw", 0), MODEL_LIMITS["yaw"])
+    yl = c(r.get("yaw_left", r.get("yaw", 0)), MODEL_LIMITS["yaw"])
+    yr = c(r.get("yaw_right", r.get("yaw", 0)), MODEL_LIMITS["yaw"])
+    up = c(r.get("pitch_up", 0), MODEL_LIMITS["pitch"])
+    down = c(r.get("pitch_down", 0), MODEL_LIMITS["pitch"])
+    roll = c(r.get("roll", 0), MODEL_LIMITS["roll"], lo=2.0)
+    return {
+        "look_left": {"yaw": -yl}, "look_right": {"yaw": yr},
+        "look_up": {"pitch": -up}, "look_down": {"pitch": down},
+        "look_up_left": {"yaw": -0.7 * yaw, "pitch": -0.7 * up}, "look_up_right": {"yaw": 0.7 * yaw, "pitch": -0.7 * up},
+        "tilt_left": {"roll": -roll}, "tilt_right": {"roll": roll},
+        "look_center": {},
+    }
 CONTEXT = 25         # left audio context for audio features (frames)
 
 
 class LiveAvatar:
-    def __init__(self, photo, sock_path, head_motion=1.0, jpeg_quality=88):
+    def __init__(self, photo, sock_path, head_motion=1.0, jpeg_quality=88, pose_range=None):
+        self.poses = poses_from_range(pose_range) or dict(POSES)
         self.av = Avatar(photo)
         self.kw = self.av.kw
         self.info = self.av.info
@@ -94,6 +131,14 @@ class LiveAvatar:
         self.t0 = None
         self.last_rendered = -1
         self.stats = {"rendered": 0, "skipped": 0, "ms_per_frame": 0.0}
+
+        # body language
+        self.pose = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}    # current offset (eased)
+        self.pose_events = []    # (frame, target dict, hold_until_frame or None)
+        self.pose_target = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
+        self.pose_release = None
+        self.moves = []          # (start_frame, per-frame offset dicts)
+        self.last_pose_frame = None
 
         self.out_q = queue.Queue(maxsize=16)
         self.client = None
@@ -150,6 +195,68 @@ class LiveAvatar:
                 self.audio[cut:] = 0
             self.speech_end_sample = min(self.speech_end_sample, cut)
             self.speech_end = int(np.ceil(self.speech_end_sample / HOP25))
+
+    # ---------- body language ----------
+
+    def gesture(self, actions, at=None, hold=False):
+        """Queues head poses, nods/shakes and expressions. `at` is a wall-clock time (e.g. when a sentence
+        starts); default is as soon as possible."""
+        with self.lock:
+            soonest = max(self.last_rendered + 1, self.playhead() + MIN_LEAD)
+            f = soonest if at is None else max(soonest, int((at - self.t0) * FPS))
+            done = []
+            for a in actions:
+                a = a.strip().lower().replace(" ", "_").replace("-", "_")
+                if a in self.poses:
+                    target = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, **self.poses[a]}
+                    release = None if (hold or a == "look_center") else f + int(HOLD_SECONDS * FPS)
+                    self.pose_events.append((f, target, release))
+                    done.append(a)
+                elif a in MOVES:
+                    kind, dur, amp = MOVES[a]
+                    n = int(dur * FPS) + 2
+                    self.moves.append((f, gesture_offsets([{"t": 0, "type": kind, "dur": dur, "amp": amp}], n)))
+                    done.append(a)
+                elif a in EMOTION_NAMES or a in ("smile", "serious", "surprised", "thinking"):
+                    emo = {"smile": "happy", "serious": "neutral", "surprised": "surprise", "thinking": "neutral"}.get(a, a)
+                    self._set_emotion(emo)
+                    if a == "thinking":
+                        look = self.poses["look_up_left"]
+                        self.pose_events.append((f, {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, **look}, f + int(3 * FPS)))
+                    done.append(a)
+            return {"done": done, "frame": f}
+
+    def _set_emotion(self, emo):
+        ch = ConditionHandler(use_emo=True, use_sc=True, use_eye_open=True, use_eye_ball=True, seq_frames=SEQ)
+        ch.setup(self.info, _emotion(emo, self.kw["emo"]), eye_f0_mode=self.kw["eye_f0_mode"], ch_info=self.kw["ch_info"])
+        self.ch = ch   # takes effect on the next motion step (within ~0.4 s)
+
+    def _pose_for(self, k):
+        """Head offset for frame k: eases toward the current target, plus any nod/shake in progress."""
+        with self.lock:
+            due = [e for e in self.pose_events if e[0] <= k]
+            if due:
+                self.pose_events = [e for e in self.pose_events if e[0] > k]
+                _, self.pose_target, self.pose_release = due[-1]
+            if self.pose_release is not None and k >= self.pose_release:
+                self.pose_target = {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}
+                self.pose_release = None
+            steps = 1 if self.last_pose_frame is None else max(1, k - self.last_pose_frame)
+            self.last_pose_frame = k
+            a = 1 - (1 - 0.11) ** steps      # ~0.5 s to settle, independent of skipped frames
+            for key in self.pose:
+                self.pose[key] += (self.pose_target[key] - self.pose[key]) * a
+            out = {f"delta_{key}": v for key, v in self.pose.items() if abs(v) > 0.05}
+            keep = []
+            for start, offs in self.moves:
+                i = k - start
+                if 0 <= i < len(offs):
+                    for key, v in offs[i].items():
+                        out[key] = out.get(key, 0.0) + v
+                if i < len(offs):
+                    keep.append((start, offs))
+            self.moves = keep
+        return out
 
     def _step_motion(self):
         """Generates the next STEP frames of motion from the audio up to them."""
@@ -221,7 +328,7 @@ class LiveAvatar:
                     self.stats["skipped"] += skipped
                 ids = list(range(first, first + batch))
                 t = time.perf_counter()
-                kp = [self.ms(x_s, self._motion_at(k)) for k in ids]
+                kp = [self.ms(x_s, self._motion_at(k), **self._pose_for(k)) for k in ids]
                 imgs = self.render([f_s0] * len(ids), np.concatenate([k[0] for k in kp]).astype(np.float32),
                                    np.concatenate([k[1] for k in kp]).astype(np.float32))
                 dt = (time.perf_counter() - t) * 1000 / len(ids)
@@ -294,6 +401,6 @@ class LiveAvatar:
 
     def info_dict(self):
         h, w = self.base.shape[:2]
-        return {"t0": self.t0, "fps": FPS, "socket": self.sock_path, "width": w, "height": h,
+        return {"poses": {k: v for k, v in self.poses.items() if v}, "t0": self.t0, "fps": FPS, "socket": self.sock_path, "width": w, "height": h,
                 "base": getattr(self, "base_path", ""), "M": np.asarray(self.M, dtype=float)[:2, :].tolist(),
                 "backend": self.av.backend, **self.stats, "playhead": self.playhead() if self.t0 else 0}

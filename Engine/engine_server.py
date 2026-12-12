@@ -99,6 +99,23 @@ def _to16k(audio, sr):
         return np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio).astype(np.float32)
 
 
+def _stretch(audio, speed, sr):
+    """Changes speaking pace without changing pitch (WSOLA, made for speech). speed > 1 = faster."""
+    import numpy as np
+    if abs(speed - 1.0) < 0.02 or audio.size < sr // 10:
+        return audio
+    try:
+        from audiotsm import wsola
+        from audiotsm.io.array import ArrayReader, ArrayWriter
+        reader = ArrayReader(audio.reshape(1, -1).astype(np.float32))
+        writer = ArrayWriter(channels=1)
+        wsola(channels=1, speed=float(speed), frame_length=int(sr * 0.032), synthesis_hop=int(sr * 0.016)).run(reader, writer)
+        return writer.data.reshape(-1).astype(np.float32)
+    except Exception:
+        import librosa
+        return librosa.effects.time_stretch(audio.astype(np.float32), rate=float(speed))
+
+
 def voice_stream(handler, body):
     """Streams speech as it's generated: one JSON line per audio chunk ({"wav", "seconds", and with
     "live": the time it's due on the live avatar and whether it continues the previous chunk})."""
@@ -131,6 +148,7 @@ def voice_stream(handler, body):
                 if audio.size == 0:
                     continue
                 sr = getattr(r, "sample_rate", None) or getattr(model, "sample_rate", 24000)
+                audio = _stretch(audio, float(body.get("speed") or 1.0), sr)
                 path = os.path.join(out_dir, f"stream-{tag}-{i}.wav")
                 secs = write_wav(path, audio, sr)
                 line = {"wav": path, "seconds": secs, "index": i, "elapsed": round(time.time() - started, 3)}
@@ -149,15 +167,15 @@ def _voice_say(body):
     import numpy as np
     kwargs = {"text": body["text"]}
     model = _voice_model(body, kwargs)
-    if body.get("speed"):
-        kwargs["speed"] = float(body["speed"])
     started = time.time()
     chunks, sample_rate = [], None
+    speed_handled = False   # models like Chatterbox Turbo accept but ignore "speed"; pace is applied afterwards
     try:
         results = model.generate(**kwargs)
     except TypeError:
-        # Some models don't take speed / ref_text; retry with the essentials.
+        # Some models don't take speed / ref_text; retry with the essentials (pace is applied afterwards).
         kwargs.pop("speed", None)
+        speed_handled = False
         try:
             results = model.generate(**kwargs)
         except TypeError:
@@ -168,6 +186,8 @@ def _voice_say(body):
         sample_rate = getattr(r, "sample_rate", None) or sample_rate
     sample_rate = sample_rate or getattr(model, "sample_rate", 24000)
     audio = np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float32)
+    if not speed_handled:
+        audio = _stretch(audio, float(body.get("speed") or 1.0), sample_rate)
     seconds = write_wav(body["out"], audio, sample_rate)
     return {"out": body["out"], "sample_rate": sample_rate, "seconds": seconds, "elapsed": time.time() - started}
 
@@ -244,7 +264,8 @@ def live_start(body):
             return cur.info_dict()
         if cur is not None:
             cur.stop()
-        av = LiveAvatar(body["photo"], body["socket"], head_motion=float(body.get("head_motion", 1.0)))
+        av = LiveAvatar(body["photo"], body["socket"], head_motion=float(body.get("head_motion", 1.0)),
+                        pose_range=body.get("pose_range"))
         av.photo = body["photo"]
         av.write_base(os.path.join(os.path.dirname(body["socket"]), "live_base.jpg"))
         av.start()
@@ -257,6 +278,92 @@ def live_speak(body):
     if av is None or not av.running:
         raise RuntimeError("live avatar not started")
     return av.add_speech(_read_wav16k(body["wav"]))
+
+
+EMBED = {"model": None, "tok": None, "dev": None, "lock": threading.Lock()}
+
+
+def embed(body):
+    """Embeds a batch of texts on the GPU (all-MiniLM-L6-v2, 384 dims, normalized). Returns base64 float32."""
+    import base64
+    import numpy as np
+    import torch
+    with EMBED["lock"]:
+        if EMBED["model"] is None:
+            from transformers import AutoModel, AutoTokenizer
+            dev = "mps" if torch.backends.mps.is_available() else "cpu"
+            name = "sentence-transformers/all-MiniLM-L6-v2"
+            EMBED["tok"] = AutoTokenizer.from_pretrained(name)
+            m = AutoModel.from_pretrained(name).to(dev).eval()
+            EMBED["model"] = m.half() if dev == "mps" else m
+            EMBED["dev"] = dev
+        tok, m, dev = EMBED["tok"], EMBED["model"], EMBED["dev"]
+        texts = [t[:1200] for t in body.get("texts", [])]
+        vecs = []
+        with torch.no_grad():
+            for i in range(0, len(texts), 256):
+                b = tok(texts[i:i + 256], padding=True, truncation=True, max_length=256, return_tensors="pt").to(dev)
+                out = m(**b).last_hidden_state
+                mask = b["attention_mask"].unsqueeze(-1).to(out.dtype)
+                v = (out * mask).sum(1) / mask.sum(1).clamp(min=1)
+                vecs.append(torch.nn.functional.normalize(v.float(), dim=-1).cpu().numpy())
+    arr = np.concatenate(vecs).astype("<f4") if vecs else np.zeros((0, 384), dtype="<f4")
+    return {"dim": int(arr.shape[1]) if arr.ndim == 2 else 384, "count": int(arr.shape[0]),
+            "vectors": base64.b64encode(arr.tobytes()).decode()}
+
+
+def pose_measure(body):
+    """Measures the owner's head movement in the Face Lab video with the avatar model's own pose estimator
+    (degrees, same convention the avatar moves in). Returns the spread around their resting pose."""
+    import numpy as np
+    import cv2
+    import imageio
+    from ampixa_talkinghead.detector import FaceLandmarks
+    from ampixa_talkinghead.ops.crop import crop_image
+    from ampixa_talkinghead.ops.motion_stitch import bin66_to_degree
+    av = LIVE["avatar"].av if LIVE.get("avatar") is not None else None
+    if av is None:
+        from ampixa_talkinghead import Avatar
+        av = Avatar(body["photo"]) if body.get("photo") else None
+    if av is None or av.network_backend != "onnx":
+        raise RuntimeError("pose measurement needs the live avatar's networks")
+    kw = av.kw
+    nets = av._onnx_networks()
+    reader = imageio.get_reader(body["video"], "ffmpeg")
+    step = int(body.get("step", 4))
+    yaws, pitches, rolls = [], [], []
+    face = FaceLandmarks()
+    try:
+        for j, img in enumerate(reader):
+            if j % step:
+                continue
+            lmk = face.crop_landmarks(img)
+            if lmk is None or not len(lmk):
+                continue
+            crop = crop_image(img, np.asarray(lmk, dtype=np.float32), dsize=512, scale=kw["crop_scale"], vx_ratio=kw["crop_vx_ratio"],
+                              vy_ratio=kw["crop_vy_ratio"], flag_do_rot=kw["crop_flag_do_rot"], pt_crop_flag=False)
+            rgb256 = cv2.resize(crop["img_crop"], (256, 256), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+            kp, _ = nets.extract_source(rgb256.transpose(2, 0, 1)[None].copy())
+            yaws.append(float(bin66_to_degree(kp["yaw"]).item()))
+            pitches.append(float(bin66_to_degree(kp["pitch"]).item()))
+            rolls.append(float(bin66_to_degree(kp["roll"]).item()))
+    finally:
+        reader.close()
+        face.close()
+    if len(yaws) < 10:
+        raise RuntimeError("not enough face frames in the video")
+    y, p, r = np.array(yaws), np.array(pitches), np.array(rolls)
+    dy, dp, dr = y - np.median(y), p - np.median(p), r - np.median(r)
+    q = lambda a: float(np.percentile(a, 95)) if a.size else 0.0
+    return {"yaw": q(np.abs(dy)), "yaw_left": q(-dy[dy < 0]), "yaw_right": q(dy[dy > 0]),
+            "pitch_up": q(-dp[dp < 0]), "pitch_down": q(dp[dp > 0]), "roll": q(np.abs(dr)), "frames": int(len(y))}
+
+
+def live_gesture(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        raise RuntimeError("live avatar not started")
+    return av.gesture(body.get("actions", []), at=body.get("at"), hold=bool(body.get("hold")))
 
 
 def live_cancel(_body):
@@ -283,6 +390,9 @@ ROUTES = {
     "/live/start": live_start,
     "/live/speak": live_speak,
     "/live/cancel": live_cancel,
+    "/live/gesture": live_gesture,
+    "/pose/measure": pose_measure,
+    "/embed": embed,
     "/live/status": live_status,
     "/live/stop": live_stop,
     "/health": health,
@@ -317,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, health())
             if self.path == "/voice/stream":
                 return voice_stream(self, body)
-            if self.path.startswith("/live/"):
+            if self.path.startswith("/live/") or self.path == "/embed":
                 return self._reply(200, route(body))   # the live stream has its own locking
             with LOCK:
                 return self._reply(200, route(body))

@@ -230,7 +230,7 @@ final class MeetingAgent: ObservableObject {
             ownerNotes.removeAll()
         }
         if let instruction { prompt += "\n\n\(instruction)" }
-        let hints = app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "))
+        let hints = await app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "))
         if !hints.isEmpty { prompt += "\n\n<knowledge_hints>\n\(hints)\n</knowledge_hints>" }
 
         thinking = "Thinking…"
@@ -254,7 +254,7 @@ final class MeetingAgent: ObservableObject {
         activity = ""
         let said = full.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !silent, !said.isEmpty, !said.hasPrefix("[SILENT") else { return }
-        if holdForApproval { drafts.append(said) } else { transcript.append(TranscriptLine(speaker: .avatar, text: said)) }
+        if holdForApproval { drafts.append(said) } else { transcript.append(TranscriptLine(speaker: .avatar, text: BodyLanguage.stripForDisplay(said))) }
     }
 
     // MARK: owner controls
@@ -263,6 +263,13 @@ final class MeetingAgent: ObservableObject {
     func addNote(_ text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
+        // "look at the camera", "nod" etc. from the console move the avatar right away.
+        let moves = app.avatar.isLive ? BodyLanguage.directRequest(in: t) : []
+        if !moves.isEmpty {
+            app.engine.liveGesture(moves)
+            transcript.append(TranscriptLine(speaker: .owner, text: "Moved: \(moves.joined(separator: ", "))"))
+            if t.split(separator: " ").count <= 6 { return }
+        }
         ownerNotes.append(t)
         transcript.append(TranscriptLine(speaker: .owner, text: "Note: \(t)"))
     }

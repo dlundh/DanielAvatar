@@ -21,6 +21,7 @@ struct DanielAvatarApp: App {
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
                 // danielavatar://talk?text=Hello — send a message from Shortcuts, scripts or tests.
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])   // reuse this window for danielavatar:// links
                 .onOpenURL { url in
                     guard url.host == "talk", let text = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                         .queryItems?.first(where: { $0.name == "text" })?.value else { return }
@@ -28,6 +29,7 @@ struct DanielAvatarApp: App {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.engine.stop() }
         }
+        .handlesExternalEvents(matching: ["*"])
         .windowToolbarStyle(.unified)
         .commands {
             CommandGroup(replacing: .newItem) {}

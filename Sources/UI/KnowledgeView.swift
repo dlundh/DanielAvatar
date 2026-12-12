@@ -77,8 +77,8 @@ struct KnowledgeView: View {
             Section {
                 HStack {
                     TextField("Try a question to see what the index finds", text: $testQuery)
-                        .onSubmit { testHits = knowledge.store.search(testQuery, sources: knowledge.sources) }
-                    Button("Search") { testHits = knowledge.store.search(testQuery, sources: knowledge.sources) }
+                        .onSubmit { Task { testHits = await knowledge.store.search(testQuery, sources: knowledge.sources) } }
+                    Button("Search") { Task { testHits = await knowledge.store.search(testQuery, sources: knowledge.sources) } }
                 }
                 ForEach(Array(testHits.enumerated()), id: \.offset) { _, h in
                     VStack(alignment: .leading, spacing: 2) {

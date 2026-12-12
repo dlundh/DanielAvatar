@@ -40,6 +40,8 @@ final class KnowledgeStore: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.dlundh.DanielAvatar.knowledge")
     private var vectors: [(id: Int64, vec: [Float])] = []
     private let embedder = Embedder()
+    /// GPU batch embedding from the local engine (much faster); falls back to Apple's sentence embedding.
+    var batchEmbed: (@Sendable ([String]) async -> [[Float]]?)?
 
     static let textExtensions: Set<String> = [
         "md", "markdown", "txt", "rtf", "html", "htm", "csv", "json", "yaml", "yml", "xml", "toml", "ini", "cfg",
@@ -48,15 +50,22 @@ final class KnowledgeStore: @unchecked Sendable {
     ]
     static let docExtensions: Set<String> = ["pdf", "docx", "doc", "pages", "odt"]
     static let skipDirs: Set<String> = [".git", "node_modules", "bin", "obj", ".build", "build", "dist", "Pods", ".venv", "venv",
-                                        "__pycache__", ".next", "DerivedData", ".idea", ".vs", "packages", "vendor", "coverage"]
+                                        "__pycache__", ".next", "DerivedData", ".idea", ".vs", "packages", "vendor", "coverage",
+                                        ".derived", ".gradle", "target", "out", ".nuxt", ".svelte-kit", ".turbo", ".cache", "wwwroot/lib"]
+
+    static let skipFiles: Set<String> = ["package-lock.json", "yarn.lock", "pnpm-lock.yaml", "podfile.lock", "cargo.lock",
+                                         "composer.lock", "gemfile.lock", "packages.lock.json", "poetry.lock"]
 
     init() {
         queue.sync {
             sqlite3_open(Paths.knowledgeDB.path, &db)
             exec("PRAGMA journal_mode=WAL")
+            exec("PRAGMA synchronous=NORMAL")
             exec("""
             CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, source TEXT, path TEXT, idx INTEGER, text TEXT, vec BLOB);
             CREATE INDEX IF NOT EXISTS chunks_source ON chunks(source);
+            CREATE TABLE IF NOT EXISTS files(source TEXT, path TEXT, mtime REAL, PRIMARY KEY(source, path));
+            CREATE INDEX IF NOT EXISTS chunks_source_path ON chunks(source, path);
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='id');
             CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text); END;
             CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text); END;
@@ -67,43 +76,122 @@ final class KnowledgeStore: @unchecked Sendable {
 
     // MARK: indexing
 
-    /// Re-indexes one source. Returns the number of passages stored.
+    /// Indexes one source in two phases:
+    /// 1. **Fast:** reads only new or changed files (in parallel), splits them into passages and stores them in one
+    ///    transaction with full-text search. The source is searchable right away (and Claude can read it directly).
+    /// 2. **Background:** adds on-device meaning embeddings in parallel, so searches also match by meaning.
+    /// Returns the number of passages in the source.
     func index(_ source: KnowledgeSource, progress: @escaping (String) -> Void) async -> Int {
+        let key = source.id.uuidString
+        let started = Date()
+        progress("Scanning \(source.name)…")
         let files = Self.collectFiles(source)
-        let sourceKey = source.id.uuidString
-        queue.sync { deleteSource(sourceKey) }
-        var count = 0
-        for (n, file) in files.enumerated() {
-            if n % 20 == 0 { progress("Indexing \(source.name): \(n)/\(files.count) files") }
-            guard let text = Self.extractText(file), !text.isEmpty else { continue }
-            let rel = file.path.replacingOccurrences(of: source.localPath + "/", with: "")
-            let chunks = Self.chunk(text, isCode: Self.textExtensions.contains(file.pathExtension.lowercased()) && !["md", "txt", "markdown"].contains(file.pathExtension.lowercased()))
-            for (i, c) in chunks.enumerated() {
-                let vec = embedder.embed("\(rel)\n\(c)")
-                queue.sync { insert(source: sourceKey, path: rel, idx: i, text: c, vec: vec) }
-                count += 1
+        let known = queue.sync { fileMTimes(key) }
+        var todo: [(url: URL, rel: String, mtime: Double)] = []
+        var seen = Set<String>()
+        for f in files {
+            let rel = f.path.replacingOccurrences(of: source.localPath + "/", with: "")
+            let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? 0
+            seen.insert(rel)
+            if known[rel] != mtime { todo.append((f, rel, mtime)) }
+        }
+        let removed = Set(known.keys).subtracting(seen)
+
+        // Phase 1: read + chunk in parallel, store in one transaction.
+        progress("Reading \(todo.count) new or changed files in \(source.name)…")
+        var results = [(rel: String, mtime: Double, chunks: [String])?](repeating: nil, count: todo.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: todo.count) { i in
+            let item = todo[i]
+            let ext = item.url.pathExtension.lowercased()
+            let text = Self.extractText(item.url) ?? ""
+            let chunks = text.isEmpty ? [] : Self.chunk(text, isCode: Self.textExtensions.contains(ext) && !["md", "txt", "markdown"].contains(ext))
+            lock.lock(); results[i] = (item.rel, item.mtime, chunks); lock.unlock()
+        }
+        queue.sync {
+            exec("BEGIN")
+            for rel in removed { deletePath(key, rel) }
+            for case let r? in results {
+                deletePath(key, r.rel)
+                for (i, c) in r.chunks.enumerated() { insert(source: key, path: r.rel, idx: i, text: c, vec: nil) }
+                setMTime(key, r.rel, r.mtime)
             }
-            if count > 60_000 { break }
+            exec("COMMIT")
+        }
+        let total = queue.sync { count(key) }
+        progress(String(format: "%@ is searchable: %d passages from %d files (%.1f s). Adding meaning search…",
+                        source.name, total, files.count, Date().timeIntervalSince(started)))
+
+        // Phase 2: meaning-search vectors for passages that don't have one yet.
+        let probe = await embedBatch(["probe"])
+        let dim = probe.first?.count ?? 0
+        if dim > 0 {
+            // Vectors from a different embedding model have another size; redo those.
+            queue.sync { exec("UPDATE chunks SET vec = NULL WHERE vec IS NOT NULL AND length(vec) != \(dim * 4)") }
+        }
+        let missing = queue.sync { missingVectors(key) }
+        var done = 0
+        for batchStart in stride(from: 0, to: missing.count, by: 1024) {
+            let batch = Array(missing[batchStart..<min(missing.count, batchStart + 1024)])
+            let vecs = await embedBatch(batch.map { "\($0.path)\n\($0.text)" })
+            queue.sync {
+                exec("BEGIN")
+                for (i, item) in batch.enumerated() where i < vecs.count && !vecs[i].isEmpty { setVector(item.id, vecs[i]) }
+                exec("COMMIT")
+            }
+            done += batch.count
+            progress("Adding meaning search to \(source.name): \(done)/\(missing.count)")
         }
         queue.sync { loadVectors() }
-        progress("Indexed \(source.name): \(count) passages from \(files.count) files")
-        return count
+        progress(String(format: "Indexed %@: %d passages from %d files in %.1f s", source.name, total, files.count, Date().timeIntervalSince(started)))
+        return total
     }
 
     func remove(_ source: KnowledgeSource) {
-        queue.sync { deleteSource(source.id.uuidString); loadVectors() }
+        queue.sync {
+            deleteSource(source.id.uuidString)
+            var stmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "DELETE FROM files WHERE source = ?", -1, &stmt, nil) == SQLITE_OK {
+                sqlite3_bind_text(stmt, 1, source.id.uuidString, -1, SQLITE_TRANSIENT)
+                sqlite3_step(stmt)
+            }
+            sqlite3_finalize(stmt)
+            loadVectors()
+        }
     }
 
     // MARK: search
 
-    func search(_ query: String, sources: [KnowledgeSource], limit: Int = 6) -> [KnowledgeHit] {
+    /// Embeds with the GPU engine when it's available, otherwise with Apple's sentence embedding (in parallel).
+    private func embedBatch(_ texts: [String]) async -> [[Float]] {
+        if let batchEmbed, let v = await batchEmbed(texts), v.count == texts.count { return v }
+        let workers = max(2, min(8, ProcessInfo.processInfo.activeProcessorCount - 2))
+        let embedders = (0..<workers).map { _ in Embedder() }
+        var out = [[Float]](repeating: [], count: texts.count)
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: workers) { w in
+            var i = w
+            while i < texts.count {
+                let v = embedders[w].embed(texts[i])
+                lock.lock(); out[i] = v; lock.unlock()
+                i += workers
+            }
+        }
+        return out
+    }
+
+    func search(_ query: String, sources: [KnowledgeSource], limit: Int = 6) async -> [KnowledgeHit] {
+        let q = await embedBatch([query]).first ?? []
+        return searchSync(query, queryVector: q, sources: sources, limit: limit)
+    }
+
+    private func searchSync(_ query: String, queryVector q: [Float], sources: [KnowledgeSource], limit: Int) -> [KnowledgeHit] {
         let names = Dictionary(uniqueKeysWithValues: sources.map { ($0.id.uuidString, $0.name) })
         let enabled = Set(sources.filter(\.enabled).map { $0.id.uuidString })
         guard !enabled.isEmpty else { return [] }
         return queue.sync {
             var scores: [Int64: Double] = [:]
             // Meaning (cosine similarity), reciprocal-rank fused with keyword (BM25) results.
-            let q = embedder.embed(query)
             if !q.isEmpty {
                 let ranked = vectors.map { ($0.id, Self.dot(q, $0.vec)) }.sorted { $0.1 > $1.1 }.prefix(40)
                 for (rank, item) in ranked.enumerated() { scores[item.0, default: 0] += 1.0 / Double(60 + rank) }
@@ -167,7 +255,10 @@ final class KnowledgeStore: @unchecked Sendable {
             }
             let ext = url.pathExtension.lowercased()
             guard textExtensions.contains(ext) || docExtensions.contains(ext) else { continue }
-            if let size = vals?.fileSize, size > 2_000_000 { continue }
+            let name = url.lastPathComponent.lowercased()
+            if skipFiles.contains(name) || name.contains(".min.") || name.hasSuffix(".map") || name.hasSuffix(".designer.cs") { continue }
+            let limit = docExtensions.contains(ext) ? 20_000_000 : 600_000   // big text files are generated, not docs
+            if let size = vals?.fileSize, size > limit { continue }
             out.append(url)
             if out.count > 20_000 { break }
         }
@@ -226,14 +317,84 @@ final class KnowledgeStore: @unchecked Sendable {
         sqlite3_finalize(stmt)
     }
 
-    private func insert(source: String, path: String, idx: Int, text: String, vec: [Float]) {
+    private func deletePath(_ source: String, _ path: String) {
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM chunks WHERE source = ? AND path = ?", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+        if sqlite3_prepare_v2(db, "DELETE FROM files WHERE source = ? AND path = ?", -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+            sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT)
+            sqlite3_step(stmt)
+        }
+        sqlite3_finalize(stmt)
+    }
+
+    private func fileMTimes(_ source: String) -> [String: Double] {
+        var out: [String: Double] = [:]
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT path, mtime FROM files WHERE source = ?", -1, &stmt, nil) == SQLITE_OK else { return out }
+        sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+        while sqlite3_step(stmt) == SQLITE_ROW { out[String(cString: sqlite3_column_text(stmt, 0))] = sqlite3_column_double(stmt, 1) }
+        sqlite3_finalize(stmt)
+        return out
+    }
+
+    private func setMTime(_ source: String, _ path: String, _ mtime: Double) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO files(source, path, mtime) VALUES (?,?,?)", -1, &stmt, nil) == SQLITE_OK else { return }
+        sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 3, mtime)
+        sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+    }
+
+    private func count(_ source: String) -> Int {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM chunks WHERE source = ?", -1, &stmt, nil) == SQLITE_OK else { return 0 }
+        sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+        let n = sqlite3_step(stmt) == SQLITE_ROW ? Int(sqlite3_column_int64(stmt, 0)) : 0
+        sqlite3_finalize(stmt)
+        return n
+    }
+
+    private func missingVectors(_ source: String) -> [(id: Int64, path: String, text: String)] {
+        var out: [(Int64, String, String)] = []
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT id, path, text FROM chunks WHERE source = ? AND vec IS NULL", -1, &stmt, nil) == SQLITE_OK else { return [] }
+        sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            out.append((sqlite3_column_int64(stmt, 0), String(cString: sqlite3_column_text(stmt, 1)), String(cString: sqlite3_column_text(stmt, 2))))
+        }
+        sqlite3_finalize(stmt)
+        return out.map { (id: $0.0, path: $0.1, text: $0.2) }
+    }
+
+    private func setVector(_ id: Int64, _ vec: [Float]) {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "UPDATE chunks SET vec = ? WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else { return }
+        _ = vec.withUnsafeBytes { sqlite3_bind_blob(stmt, 1, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
+        sqlite3_bind_int64(stmt, 2, id)
+        sqlite3_step(stmt)
+        sqlite3_finalize(stmt)
+    }
+
+    private func insert(source: String, path: String, idx: Int, text: String, vec: [Float]?) {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, "INSERT INTO chunks(source, path, idx, text, vec) VALUES (?,?,?,?,?)", -1, &stmt, nil) == SQLITE_OK else { return }
         sqlite3_bind_text(stmt, 1, source, -1, SQLITE_TRANSIENT)
         sqlite3_bind_text(stmt, 2, path, -1, SQLITE_TRANSIENT)
         sqlite3_bind_int(stmt, 3, Int32(idx))
         sqlite3_bind_text(stmt, 4, text, -1, SQLITE_TRANSIENT)
-        vec.withUnsafeBytes { sqlite3_bind_blob(stmt, 5, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
+        if let vec, !vec.isEmpty {
+            _ = vec.withUnsafeBytes { sqlite3_bind_blob(stmt, 5, $0.baseAddress, Int32($0.count), SQLITE_TRANSIENT) }
+        } else {
+            sqlite3_bind_null(stmt, 5)
+        }
         sqlite3_step(stmt)
         sqlite3_finalize(stmt)
     }
@@ -262,35 +423,19 @@ final class KnowledgeStore: @unchecked Sendable {
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-/// On-device text embeddings: Apple's contextual embedding model when available, otherwise the
-/// static sentence embedding. Vectors are L2-normalized.
+/// On-device text embeddings with Apple's sentence embedding: fast enough to index a large project in about a minute.
+/// (Keyword search and Claude reading the files directly cover precise lookups; this adds "means the same" matching.)
+/// Vectors are L2-normalized.
 final class Embedder: @unchecked Sendable {
-    private let contextual: NLContextualEmbedding? = {
-        guard let e = NLContextualEmbedding(language: .english) else { return nil }
-        if !e.hasAvailableAssets { e.requestAssets { _, _ in } }
-        return e
-    }()
-    private lazy var sentence = NLEmbedding.sentenceEmbedding(for: .english)
-    private var loaded = false
+    private let model = NLEmbedding.sentenceEmbedding(for: .english)
     private let lock = NSLock()
+    static let dimension = NLEmbedding.sentenceEmbedding(for: .english)?.dimension ?? 512
 
     func embed(_ text: String) -> [Float] {
         lock.lock(); defer { lock.unlock() }
-        let t = String(text.prefix(1200))
-        if let c = contextual, c.hasAvailableAssets {
-            if !loaded { try? c.load(); loaded = true }
-            if let result = try? c.embeddingResult(for: t, language: .english) {
-                var sum = [Double](repeating: 0, count: c.dimension)
-                var n = 0
-                result.enumerateTokenVectors(in: t.startIndex..<t.endIndex) { vec, _ in
-                    for i in 0..<min(vec.count, sum.count) { sum[i] += vec[i] }
-                    n += 1
-                    return true
-                }
-                if n > 0 { return Self.normalize(sum.map { Float($0 / Double(n)) }) }
-            }
-        }
-        if let v = sentence?.vector(for: t) { return Self.normalize(v.map(Float.init)) }
+        // Sentence embeddings work best on a focused span: the path plus the start of the passage.
+        let t = String(text.prefix(600))
+        if let v = model?.vector(for: t) { return Self.normalize(v.map(Float.init)) }
         return []
     }
 

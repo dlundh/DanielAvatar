@@ -25,7 +25,7 @@ final class SpeechPipeline: ObservableObject {
     /// A queued sentence: either already voiced (system voice, fillers) or to be streamed from the cloned voice.
     private enum Item {
         case prepared(Task<Prepared?, Never>)
-        case stream(String, AppSettings)
+        case stream(String, AppSettings, [String])
         func cancel() { if case .prepared(let t) = self { t.cancel() } }
     }
     private var pending: [Item] = []
@@ -39,6 +39,7 @@ final class SpeechPipeline: ObservableObject {
         let envelope: [Float]
         let frames: [CIImage]?
         let fps: Double
+        var actions: [String] = []
     }
 
     init(voice: VoiceSynth, avatar: AvatarEngine, engine: LocalEngine, settings: @escaping () -> AppSettings) {
@@ -91,14 +92,19 @@ final class SpeechPipeline: ObservableObject {
     }
 
     func say(_ sentence: String) {
-        let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        // Body-language cues ride along with the sentence and are performed when it starts.
+        let (clean, actions) = BodyLanguage.extract(sentence)
+        let text = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.isEmpty || !text.contains(where: { $0.isLetter || $0.isNumber }) {
+            if avatar.isLive { engine.liveGesture(actions) }
+            return
+        }
         let gen = generation
         let s = settings()
         queued.append(text)
         // Cloned voice: stream it, so the first words play while the rest is still being generated.
         if s.voiceEngine == .cloned, s.voiceProfile != nil, engine.voiceAvailable, case .running = engine.state {
-            pending.append(.stream(text, s))
+            pending.append(.stream(text, s, actions))
             pump()
             return
         }
@@ -106,7 +112,7 @@ final class SpeechPipeline: ObservableObject {
             TurnClock.mark("voice: start \(text.prefix(30))")
             guard let audio = await self.voice.synthesize(text, settings: s), gen == self.generation else { return nil }
             TurnClock.mark(String(format: "voice: done (%.1fs of audio)", Double(audio.frameLength) / audio.format.sampleRate))
-            return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
+            return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25, actions: actions)
         }
         pending.append(.prepared(job))
         pump()
@@ -145,8 +151,8 @@ final class SpeechPipeline: ObservableObject {
                     break
                 }
                 let next = self.pending.removeFirst()
-                if case .stream(let text, let s) = next {
-                    let end = await self.playStream(text, settings: s, gen: gen, after: liveEnd)
+                if case .stream(let text, let s, let actions) = next {
+                    let end = await self.playStream(text, settings: s, gen: gen, after: liveEnd, actions: actions)
                     guard gen == self.generation else { return }
                     liveEnd = max(liveEnd, end)
                     continue
@@ -166,6 +172,7 @@ final class SpeechPipeline: ObservableObject {
                     try? FileManager.default.removeItem(at: wav)
                     guard gen == self.generation else { return }
                     if let start {
+                        self.engine.liveGesture(item.actions, at: start)
                         TurnClock.mark(String(format: "face: speech starts in %.2fs", start - Date().timeIntervalSince1970))
                         self.primary.schedule(item.audio, atWallTime: start)
                         if self.monitorEnabled { self.monitor.schedule(item.audio, atWallTime: start) }
@@ -191,15 +198,16 @@ final class SpeechPipeline: ObservableObject {
     }
 
     /// Streams one sentence in the cloned voice. Returns the wall time when its audio finishes.
-    private func playStream(_ text: String, settings s: AppSettings, gen: Int, after previousEnd: Double) async -> Double {
+    private func playStream(_ text: String, settings s: AppSettings, gen: Int, after previousEnd: Double, actions: [String] = []) async -> Double {
         guard let profile = s.voiceProfile else { return previousEnd }
         let live = avatar.isLive
         var end = max(previousEnd, Date().timeIntervalSince1970)
         var first = true
+        var first2 = true
         TurnClock.mark("voice stream: start \(text.prefix(30))")
         do {
             for try await chunk in engine.streamVoice(text, model: s.cloneModel, reference: profile.referenceFile,
-                                                      referenceText: profile.referenceText, live: live) {
+                                                      referenceText: profile.referenceText, speed: s.cloneSpeed, live: live) {
                 guard gen == generation else { return end }
                 guard let buf = PCM.read(chunk.wav) else { continue }
                 try? FileManager.default.removeItem(at: chunk.wav)
@@ -222,6 +230,7 @@ final class SpeechPipeline: ObservableObject {
                         primary.schedule(buf, atWallTime: start)
                         if monitorEnabled { monitor.schedule(buf, atWallTime: start) }
                     }
+                    if first2 { engine.liveGesture(actions, at: start); first2 = false }
                     end = max(end, start + chunk.seconds)
                 } else {
                     // Built-in face: queue the audio and move the mouth when this piece begins.

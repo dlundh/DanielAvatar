@@ -15,8 +15,8 @@ final class LocalEngine: ObservableObject {
     @Published private(set) var avatarLoaded = false
 
     private var process: Process?
-    private let port = 47811
-    private let token = UUID().uuidString
+    let port = 47811
+    let token = UUID().uuidString
     private var serverScript: URL? { Bundle.main.url(forResource: "engine_server", withExtension: "py", subdirectory: "Engine") }
     private var setupScript: URL? { Bundle.main.url(forResource: "engine_setup", withExtension: "sh", subdirectory: "Engine") }
     private var python: URL { Paths.engineVenv.appendingPathComponent("bin/python") }
@@ -141,7 +141,7 @@ final class LocalEngine: ObservableObject {
 
     /// Generates speech in the cloned voice and yields it in small pieces as soon as each is ready.
     /// With `live`, each piece is also spliced into the live avatar's timeline.
-    func streamVoice(_ text: String, model: String, reference: String, referenceText: String, live: Bool) -> AsyncThrowingStream<VoiceChunk, Error> {
+    func streamVoice(_ text: String, model: String, reference: String, referenceText: String, speed: Double, live: Bool) -> AsyncThrowingStream<VoiceChunk, Error> {
         AsyncThrowingStream { continuation in
             let task = Task { @MainActor in
                 do {
@@ -153,7 +153,7 @@ final class LocalEngine: ObservableObject {
                     req.timeoutInterval = 120
                     req.httpBody = try JSONSerialization.data(withJSONObject: [
                         "text": text, "model": model, "ref_audio": reference, "ref_text": referenceText,
-                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25,
+                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25, "speed": speed,
                     ])
                     let (bytes, _) = try await URLSession.shared.bytes(for: req)
                     for try await line in bytes.lines {
@@ -193,7 +193,12 @@ final class LocalEngine: ObservableObject {
 
     func liveStart(photo: String, restart: Bool) async throws -> LiveStream.Info {
         let sock = Paths.support.appendingPathComponent("live.sock").path
-        let r = try await post("/live/start", ["photo": photo, "socket": sock, "head_motion": 1.0, "restart": restart], timeout: 120)
+        var body: [String: Any] = ["photo": photo, "socket": sock, "head_motion": 1.0, "restart": restart]
+        if let pose = FaceLab.PoseRange.load() {
+            body["pose_range"] = ["yaw": pose.yaw, "yaw_left": pose.yawLeft ?? pose.yaw, "yaw_right": pose.yawRight ?? pose.yaw,
+                                  "pitch_up": pose.pitchUp, "pitch_down": pose.pitchDown, "roll": pose.roll]
+        }
+        let r = try await post("/live/start", body, timeout: 120)
         guard let t0 = r["t0"] as? Double, let base = r["base"] as? String, let m = r["M"] as? [[Double]] else {
             throw EngineError.message(r["error"] as? String ?? "live avatar didn't start")
         }
@@ -206,6 +211,41 @@ final class LocalEngine: ObservableObject {
         let r = try await post("/live/speak", ["wav": wav.path], timeout: 10)
         guard let t = r["start_time"] as? Double else { throw EngineError.message(r["error"] as? String ?? "no start time") }
         return t
+    }
+
+    /// Embeds texts on the GPU in one batch (384-dim, normalized). nil if the engine isn't available.
+    nonisolated func embed(_ texts: [String]) async -> [[Float]]? {
+        guard !texts.isEmpty else { return [] }
+        let (port, token) = await MainActor.run { (self.port, self.token) }
+        guard await MainActor.run(body: { if case .running = self.state { return true }; return false }) else { return nil }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/embed")!)
+        req.httpMethod = "POST"
+        req.setValue(token, forHTTPHeaderField: "X-DA-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 120
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: ["texts": texts]) else { return nil }
+        req.httpBody = bodyData
+        guard let (data, resp) = try? await URLSession.shared.data(for: req), (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let dim = obj["dim"] as? Int, let b64 = obj["vectors"] as? String, let raw = Data(base64Encoded: b64) else { return nil }
+        let floats = raw.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        guard dim > 0, floats.count == dim * texts.count else { return nil }
+        return stride(from: 0, to: floats.count, by: dim).map { Array(floats[$0..<($0 + dim)]) }
+    }
+
+    func measurePose(video: URL) async throws -> [String: Double] {
+        let r = try await post("/pose/measure", ["video": video.path], timeout: 180)
+        var out: [String: Double] = [:]
+        for (k, v) in r { if let d = v as? Double { out[k] = d } else if let i = v as? Int { out[k] = Double(i) } }
+        return out
+    }
+
+    /// Head poses, nods and expressions on the live avatar, at a wall-clock time (nil = right away).
+    func liveGesture(_ actions: [String], at: Double? = nil, hold: Bool = false) {
+        guard !actions.isEmpty else { return }
+        var body: [String: Any] = ["actions": actions, "hold": hold]
+        if let at { body["at"] = at }
+        Task { _ = try? await post("/live/gesture", body, timeout: 3) }
     }
 
     func liveCancel() { Task { _ = try? await post("/live/cancel", [:], timeout: 3) } }

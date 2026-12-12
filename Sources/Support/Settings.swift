@@ -105,5 +105,5 @@ struct VoiceProfile: Codable, Equatable {
 
     /// Maps the owner's natural pace to AVSpeechUtterance's rate scale (0.5 ≈ 160–170 wpm).
     var suggestedSystemRate: Double { min(0.62, max(0.38, 0.5 * wordsPerMinute / 165)) }
-    var suggestedCloneSpeed: Double { min(1.3, max(0.8, wordsPerMinute / 160)) }
+    var suggestedCloneSpeed: Double { min(1.4, max(0.9, wordsPerMinute / 150)) }
 }

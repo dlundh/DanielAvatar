@@ -118,6 +118,13 @@ final class TalkSession: ObservableObject {
         let myTurn = turn
         avatarWords = []
         TurnClock.begin("you: \(text.prefix(60))")
+        // Movement requests ("look to the left") happen instantly, before Claude even answers.
+        let performed = app.avatar.isLive ? BodyLanguage.directRequest(in: text) : []
+        if !performed.isEmpty {
+            let hold = text.range(of: #"\b(keep|stay|hold)\b"#, options: [.regularExpression, .caseInsensitive]) != nil
+            app.engine.liveGesture(performed, hold: hold)
+            TurnClock.mark("moved: \(performed.joined(separator: ", "))")
+        }
         messages.append(ChatMessage(role: .user, text: text))
         messages.append(ChatMessage(role: .avatar, text: ""))
         let index = messages.count - 1
@@ -139,8 +146,11 @@ final class TalkSession: ObservableObject {
         current = Task { @MainActor in
             do {
                 let session = try self.ensureSession()
-                let context = self.app.knowledge.context(for: text)
-                let prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
+                let context = await self.app.knowledge.context(for: text)
+                var prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
+                if !performed.isEmpty {
+                    prompt += "\n\n(Your avatar already did this on screen: \(performed.joined(separator: ", ")). Don't add those cues again; reply briefly.)"
+                }
                 var splitter = SentenceSplitter()
                 var first = true
                 for try await piece in session.ask(prompt) {
@@ -202,7 +212,7 @@ final class TalkSession: ObservableObject {
     }
 
     private func remember(_ sentence: String) {
-        avatarWords.formUnion(Self.words(sentence))
+        avatarWords.formUnion(Self.words(BodyLanguage.stripForDisplay(sentence)))
         lastAvatarSpeech = Date()
     }
 

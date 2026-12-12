@@ -108,7 +108,8 @@ struct MessageBubble: View {
             }
         case .avatar:
             HStack {
-                Text(message.text.isEmpty ? "…" : (try? AttributedString(markdown: message.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(message.text))
+                let shown = BodyLanguage.stripForDisplay(message.text)
+                Text(shown.isEmpty ? "…" : (try? AttributedString(markdown: shown, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(shown))
                     .textSelection(.enabled).padding(10)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12))
                 Spacer(minLength: 40)

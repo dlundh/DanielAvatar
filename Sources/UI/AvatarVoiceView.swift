@@ -92,7 +92,7 @@ struct AvatarVoiceView: View {
                 case .cloned:
                     if app.settings.voiceProfile == nil { Text("Record a sample in Voice Lab first.").foregroundStyle(.orange) }
                     TextField("Clone model", text: $app.settings.cloneModel)
-                    Slider(value: $app.settings.cloneSpeed, in: 0.8...1.3) { Text("Pace ×\(String(format: "%.2f", app.settings.cloneSpeed))") }
+                    Slider(value: $app.settings.cloneSpeed, in: 0.8...1.6, step: 0.05) { Text("Pace ×\(String(format: "%.2f", app.settings.cloneSpeed))") }
                 case .personal:
                     Text("Personal Voice: \(voice.personalVoiceStatus). Create one in System Settings › Accessibility › Personal Voice (about 15 minutes of reading).")
                         .font(.callout).foregroundStyle(.secondary)
@@ -118,7 +118,7 @@ struct AvatarVoiceView: View {
                     }
                 }
                 if app.settings.voiceEngine != .cloned {
-                    Slider(value: $app.settings.speechRate, in: 0.35...0.65) { Text("Pace") }
+                    Slider(value: $app.settings.speechRate, in: 0.35...0.75) { Text("Pace") }
                 }
                 HStack {
                     TextField("Preview text", text: $previewText)
@@ -261,6 +261,7 @@ struct FaceLabSection: View {
                             Text("Best still score \(Int(r.bestStillScore * 100))/100 · face in \(Int(r.faceFound * 100))% of frames")
                             Text("Lighting \(r.lighting) · sharpness \(r.sharpness) · \(r.framesAnalyzed) frames checked")
                             Text(r.clip != nil ? "Natural video clip: \(String(format: "%.1f", r.clipSeconds)) s ✓" : "No usable video clip").foregroundStyle(r.clip != nil ? .green : .orange)
+                            if let pose = r.pose { Text("Your natural movement: \(pose.description)") }
                             ForEach(r.tips, id: \.self) { Text("• \($0)").foregroundStyle(.orange) }
                         }
                         .font(.callout)

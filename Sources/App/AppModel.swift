@@ -36,6 +36,8 @@ final class AppModel: ObservableObject {
         // Chatterbox Turbo is 2-3x faster than the original model at the same quality.
         if settings.cloneModel == "mlx-community/chatterbox-fp16" { settings.cloneModel = "mlx-community/chatterbox-turbo-8bit" }
         voice.engine = engine
+        let eng = engine
+        knowledge.store.batchEmbed = { texts in await eng.embed(texts) }
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
         if let data = try? Data(contentsOf: autoJoinFile), let saved = try? JSONDecoder().decode(AutoJoinState.self, from: data) {
             autoJoin = saved.ids
@@ -63,6 +65,11 @@ final class AppModel: ObservableObject {
         }
         talk.prewarm()
         pipeline.warmFillers()
+        // Catch up on knowledge sources: finishes interrupted indexing and picks up changed files (only those are read).
+        Task { @MainActor in
+            if self.engine.isInstalled { _ = await self.engine.ensureRunning() }
+            await self.knowledge.reindexAll()
+        }
         scheduler = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkAutoJoin() }
         }
@@ -137,6 +144,7 @@ final class AppModel: ObservableObject {
 
     /// Uses the Face Lab's results: the best still drives the built-in avatar, the best clip the neural one.
     func applyFaceReport(_ r: FaceLab.FaceReport) {
+        try? FileManager.default.removeItem(at: FaceLab.PoseRange.file)   // re-measured from the new session
         settings.portraitPath = r.bestStill
         settings.portraitVideoPath = r.clip ?? ""
         loadPortrait()
@@ -164,6 +172,14 @@ final class AppModel: ObservableObject {
             guard let stream = LiveStream(info: info) else { neuralStatus = "Couldn't open the live stream."; return }
             avatar.setLive(stream)
             neuralStatus = "Live avatar running."
+            // Head movements use the owner's own range, measured from the latest Face Lab session.
+            if FaceLab.PoseRange.load() == nil, let session = latestFaceSession {
+                neuralStatus = "Measuring your natural head movement from the Face Lab session…"
+                if await faceLab.measurePose(session, engine: engine) != nil {
+                    await prepareNeural(restart: true)   // restart with your measured angles
+                    return
+                }
+            }
             Diagnostics.log("Live avatar started (t0 \(info.t0))")
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(6))
@@ -176,6 +192,11 @@ final class AppModel: ObservableObject {
             neuralStatus = "Live avatar: \(error.localizedDescription)"
             Diagnostics.log("Live avatar failed: \(error.localizedDescription)")
         }
+    }
+
+    var latestFaceSession: URL? {
+        (try? FileManager.default.contentsOfDirectory(at: Paths.avatar, includingPropertiesForKeys: nil))?
+            .filter { $0.lastPathComponent.hasPrefix("face-session-") }.sorted { $0.path > $1.path }.first
     }
 
     func stopNeural() {

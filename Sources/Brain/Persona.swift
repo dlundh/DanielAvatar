@@ -19,6 +19,8 @@ enum Persona {
           ("in the billing service…", "the open Jira tickets show…").
         - Never modify files or run commands. If something needs changing, describe it.
 
+        \(BodyLanguage.promptGuide)
+
         Style: \(s.speakingStyle)
 
         \(knowledge)
@@ -43,6 +45,7 @@ enum Persona {
         - If nothing needs to be said by \(s.ownerName), reply with exactly [SILENT].
         - Use the knowledge sources and tools to check facts before stating them, but keep the wait short.
         - Style: \(s.speakingStyle)
+        - \(BodyLanguage.promptGuide)
 
         \(knowledge)
         """

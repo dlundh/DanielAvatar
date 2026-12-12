@@ -35,6 +35,24 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         (17, "Relax again, mouth closed, as if you're listening in a meeting."),
     ]
 
+    /// How far the owner naturally turned, tilted and nodded during the session (degrees from their resting pose).
+    struct PoseRange: Codable, Equatable {
+        var yaw: Double
+        var yawLeft: Double? = nil
+        var yawRight: Double? = nil
+        var pitchUp: Double
+        var pitchDown: Double
+        var roll: Double
+        var frames: Int
+        static var file: URL { Paths.avatar.appendingPathComponent("pose-range.json") }
+        static func load() -> PoseRange? { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(PoseRange.self, from: $0) } }
+        func save() { if let d = try? JSONEncoder().encode(self) { try? d.write(to: Self.file) } }
+        var description: String {
+            String(format: "turns %.0f° left / %.0f° right, looks up %.0f° / down %.0f°, tilts ±%.0f°",
+                   yawLeft ?? yaw, yawRight ?? yaw, pitchUp, pitchDown, roll)
+        }
+    }
+
     struct FaceReport: Equatable {
         var framesAnalyzed: Int
         var faceFound: Double            // share of frames with a face
@@ -45,6 +63,7 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         var lighting: String
         var sharpness: String
         var tips: [String]
+        var pose: PoseRange?
     }
 
     func prepareCamera() -> Bool {
@@ -173,6 +192,7 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         var sharpness: Double = 0
         var centered: Double = 0
         var faceRect = CGRect.zero
+        var yawDeg: Double = 0, pitchDeg: Double = 0, rollDeg: Double = 0
         var total: Double {
             guard face else { return 0 }
             let light = 1 - min(1, abs(brightness - 0.5) * 2.2)
@@ -255,11 +275,24 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         let r = FaceReport(framesAnalyzed: scores.count, faceFound: faceShare, bestStill: stillURL.path, bestStillScore: bestScore,
                            clip: clipPath, clipSeconds: best.map { $0.end - $0.start } ?? 0,
                            lighting: bright < 0.32 ? "dim" : bright > 0.72 ? "bright" : "good",
-                           sharpness: sharp < 0.35 ? "soft" : sharp < 0.6 ? "fair" : "sharp", tips: tips)
+                           sharpness: sharp < 0.35 ? "soft" : sharp < 0.6 ? "fair" : "sharp", tips: tips, pose: nil)
         report = r
         log("Best still \(stillURL.path), clip \(clipPath ?? "none")")
         status = "Done. Your avatar now uses this session."
         return r
+    }
+
+    /// Measures how far the owner naturally turns, nods and tilts in a session video, using the avatar model's
+    /// own pose estimator (exact degrees, same units the avatar moves in).
+    func measurePose(_ url: URL, engine: LocalEngine) async -> PoseRange? {
+        guard let r = try? await engine.measurePose(video: url) else { log("Pose measurement failed"); return nil }
+        let pose = PoseRange(yaw: r["yaw"] ?? 0, yawLeft: r["yaw_left"], yawRight: r["yaw_right"],
+                             pitchUp: r["pitch_up"] ?? 0, pitchDown: r["pitch_down"] ?? 0, roll: r["roll"] ?? 0,
+                             frames: Int(r["frames"] ?? 0))
+        pose.save()
+        log("Pose range (from \(url.lastPathComponent)): \(pose.description)")
+        report?.pose = pose
+        return pose
     }
 
     private nonisolated static func score(_ pb: CVPixelBuffer, time: Double, context: CIContext) -> FrameScore {
@@ -272,6 +305,9 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         s.face = true
         s.faceRect = face.boundingBox
         s.quality = Double(quality.results?.first?.faceCaptureQuality ?? 0.5)
+        s.yawDeg = (face.yaw?.doubleValue ?? 0) * 180 / .pi
+        s.pitchDeg = (face.pitch?.doubleValue ?? 0) * 180 / .pi
+        s.rollDeg = (face.roll?.doubleValue ?? 0) * 180 / .pi
         let yaw = abs(face.yaw?.doubleValue ?? 0), pitch = abs(face.pitch?.doubleValue ?? 0), roll = abs(face.roll?.doubleValue ?? 0)
         s.frontal = max(0, 1 - (yaw / 0.5 + pitch / 0.5 + roll / 0.6) / 1.5)
         s.centered = max(0, 1 - abs(face.boundingBox.midX - 0.5) * 3)

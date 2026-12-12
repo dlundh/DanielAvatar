@@ -26,6 +26,7 @@ if [[ " $WANT " == *" voice "* ]]; then
   "$VENV/bin/pip" install -U mlx-audio
   # Voice cloning in some mlx-audio models needs these too.
   "$VENV/bin/pip" install -U torchaudio transformers soundfile || true
+  "$VENV/bin/pip" install -U audiotsm   # pitch-preserving pace control
 fi
 if [[ " $WANT " == *" avatar "* ]]; then
   echo "Installing the talking-head model (ampixa-talkinghead)…"
