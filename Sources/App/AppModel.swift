@@ -164,6 +164,7 @@ final class AppModel: ObservableObject {
             guard let stream = LiveStream(info: info) else { neuralStatus = "Couldn't open the live stream."; return }
             avatar.setLive(stream)
             neuralStatus = "Live avatar running."
+            Diagnostics.log("Live avatar started (t0 \(info.t0))")
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(6))
                 let st = await self.engine.liveStatus()
@@ -173,6 +174,7 @@ final class AppModel: ObservableObject {
             }
         } catch {
             neuralStatus = "Live avatar: \(error.localizedDescription)"
+            Diagnostics.log("Live avatar failed: \(error.localizedDescription)")
         }
     }
 

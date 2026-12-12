@@ -69,11 +69,9 @@ def voice_say(body):
         _throttle_live(False)
 
 
-def _voice_say(body):
-    import numpy as np
+def _voice_model(body, kwargs):
     model_id = body.get("model") or "mlx-community/chatterbox-turbo-8bit"
     model = load_voice(model_id)
-    kwargs = {"text": body["text"]}
     ref = body.get("ref_audio")
     if ref and hasattr(model, "prepare_conditionals"):
         # Analyze the voice sample once and reuse it for every sentence (saves ~1.3 s per sentence).
@@ -86,6 +84,71 @@ def _voice_say(body):
             kwargs["ref_audio"] = ref
         if body.get("ref_text"):
             kwargs["ref_text"] = body["ref_text"]
+    return model
+
+
+def _to16k(audio, sr):
+    import numpy as np
+    if sr == 16000:
+        return audio.astype(np.float32)
+    try:
+        import soxr
+        return soxr.resample(audio, sr, 16000).astype(np.float32)
+    except Exception:
+        n = int(round(len(audio) * 16000 / sr))
+        return np.interp(np.linspace(0, len(audio) - 1, n), np.arange(len(audio)), audio).astype(np.float32)
+
+
+def voice_stream(handler, body):
+    """Streams speech as it's generated: one JSON line per audio chunk ({"wav", "seconds", and with
+    "live": the time it's due on the live avatar and whether it continues the previous chunk})."""
+    import numpy as np
+    import uuid
+    handler.send_response(200)
+    handler.send_header("Content-Type", "application/x-ndjson")
+    handler.send_header("Connection", "close")
+    handler.end_headers()
+
+    def emit(obj):
+        handler.wfile.write((json.dumps(obj) + "\n").encode())
+        handler.wfile.flush()
+
+    live = LIVE["avatar"] if body.get("live") and LIVE.get("avatar") is not None and LIVE["avatar"].running else None
+    out_dir = body.get("out_dir") or "/tmp"
+    tag = uuid.uuid4().hex[:8]
+    started = time.time()
+    with LOCK:
+        _throttle_live(True)
+        try:
+            kwargs = {"text": body["text"]}
+            model = _voice_model(body, kwargs)
+            if hasattr(model, "stream_generate"):
+                gen = model.stream_generate(chunk_size=int(body.get("chunk_size", 25)), **kwargs)
+            else:
+                gen = model.generate(**kwargs)
+            for i, r in enumerate(gen):
+                audio = np.array(r.audio, dtype=np.float32).reshape(-1)
+                if audio.size == 0:
+                    continue
+                sr = getattr(r, "sample_rate", None) or getattr(model, "sample_rate", 24000)
+                path = os.path.join(out_dir, f"stream-{tag}-{i}.wav")
+                secs = write_wav(path, audio, sr)
+                line = {"wav": path, "seconds": secs, "index": i, "elapsed": round(time.time() - started, 3)}
+                if live is not None:
+                    line.update(live.add_speech(_to16k(audio, sr)))
+                emit(line)
+            emit({"done": True, "elapsed": round(time.time() - started, 3)})
+        except Exception as exc:
+            traceback.print_exc()
+            emit({"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            _throttle_live(False)
+
+
+def _voice_say(body):
+    import numpy as np
+    kwargs = {"text": body["text"]}
+    model = _voice_model(body, kwargs)
     if body.get("speed"):
         kwargs["speed"] = float(body["speed"])
     started = time.time()
@@ -225,6 +288,7 @@ ROUTES = {
     "/health": health,
     "/voice/say": voice_say,
     "/voice/warm": voice_warm,
+    "/voice/stream": None,
     "/avatar/load": avatar_load,
     "/avatar/render": avatar_render,
 }
@@ -246,11 +310,13 @@ class Handler(BaseHTTPRequestHandler):
         if TOKEN and self.headers.get("X-DA-Token") != TOKEN:
             return self._reply(403, {"error": "bad token"})
         route = ROUTES.get(self.path)
-        if route is None:
+        if route is None and self.path != "/voice/stream":
             return self._reply(404, {"error": "not found"})
         try:
             if route is health:
                 return self._reply(200, health())
+            if self.path == "/voice/stream":
+                return voice_stream(self, body)
             if self.path.startswith("/live/"):
                 return self._reply(200, route(body))   # the live stream has its own locking
             with LOCK:

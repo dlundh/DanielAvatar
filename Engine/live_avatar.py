@@ -88,6 +88,7 @@ class LiveAvatar:
         # timeline
         self.audio = np.zeros(0, dtype=np.float32)   # 16 kHz, frame k = samples [k*640, (k+1)*640)
         self.speech_end = 0                          # first frame after the last scheduled speech
+        self.speech_end_sample = 0                   # same, in 16 kHz samples (keeps streamed chunks gapless)
         self.res = None                              # motion buffer (1, n, dim)
         self.res_base = 0                            # absolute frame index of res[:, 0]
         self.t0 = None
@@ -126,24 +127,29 @@ class LiveAvatar:
             self.audio = np.concatenate([self.audio, np.zeros(need - len(self.audio), dtype=np.float32)])
 
     def add_speech(self, wav):
-        """Splices speech into the timeline as soon as possible after anything already scheduled.
-        Returns the wall-clock time at which its first sample should be heard."""
+        """Splices speech into the timeline right after anything already scheduled (sample-exact, so
+        streamed chunks join without gaps), or as soon as possible if nothing is. Returns the wall-clock
+        time its first sample is due and whether it directly continues the previous chunk."""
         with self.lock:
-            earliest = max(self.n_motion + 1, self.speech_end)
-            start = earliest
-            frames = int(np.ceil(len(wav) / HOP25))
-            self._ensure_audio(start + frames + SEQ)
-            self.audio[start * HOP25:start * HOP25 + len(wav)] = wav
-            self.speech_end = start + frames
-            return {"start_time": self.t0 + start / FPS, "start_frame": start, "frames": frames}
+            earliest = (self.n_motion + 1) * HOP25
+            start = max(earliest, self.speech_end_sample)
+            contiguous = start == self.speech_end_sample and start > 0
+            end = start + len(wav)
+            self._ensure_audio(int(np.ceil(end / HOP25)) + SEQ)
+            self.audio[start:end] = wav
+            self.speech_end_sample = end
+            self.speech_end = int(np.ceil(end / HOP25))
+            return {"start_time": self.t0 + start / SR, "start_frame": start // HOP25,
+                    "frames": int(np.ceil(len(wav) / HOP25)), "contiguous": contiguous}
 
     def cancel_speech(self):
         """Silences everything not yet turned into motion (used when the person interrupts)."""
         with self.lock:
-            cut = self.n_motion + 1
-            if len(self.audio) > cut * HOP25:
-                self.audio[cut * HOP25:] = 0
-            self.speech_end = min(self.speech_end, cut)
+            cut = (self.n_motion + 1) * HOP25
+            if len(self.audio) > cut:
+                self.audio[cut:] = 0
+            self.speech_end_sample = min(self.speech_end_sample, cut)
+            self.speech_end = int(np.ceil(self.speech_end_sample / HOP25))
 
     def _step_motion(self):
         """Generates the next STEP frames of motion from the audio up to them."""
@@ -268,7 +274,17 @@ class LiveAvatar:
                 conn, _ = srv.accept()
             except socket.timeout:
                 continue
-            conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+            except OSError:
+                log.exception("live: accept failed")
+                time.sleep(0.5)
+                continue
+            for size in (2 * 1024 * 1024, 1024 * 1024, 512 * 1024):
+                try:
+                    conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)   # macOS caps this; take what fits
+                    break
+                except OSError:
+                    continue
+            log.warning("live: app connected")
             self.client = conn
         srv.close()
 

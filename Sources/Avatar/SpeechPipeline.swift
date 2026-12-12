@@ -22,7 +22,13 @@ final class SpeechPipeline: ObservableObject {
     var monitorEnabled = false
 
     private var generation = 0
-    private var pending: [Task<Prepared?, Never>] = []
+    /// A queued sentence: either already voiced (system voice, fillers) or to be streamed from the cloned voice.
+    private enum Item {
+        case prepared(Task<Prepared?, Never>)
+        case stream(String, AppSettings)
+        func cancel() { if case .prepared(let t) = self { t.cancel() } }
+    }
+    private var pending: [Item] = []
     private var player: Task<Void, Never>?
     var onSpoken: ((String) -> Void)?
     var onSpeakingChanged: ((Bool) -> Void)?
@@ -79,7 +85,7 @@ final class SpeechPipeline: ObservableObject {
         guard let item = fillerCache[text] else { say(text); return true }
         let job = Task<Prepared?, Never> { item }
         queued.append(item.text)
-        pending.append(job)
+        pending.append(.prepared(job))
         pump()
         return true
     }
@@ -90,13 +96,19 @@ final class SpeechPipeline: ObservableObject {
         let gen = generation
         let s = settings()
         queued.append(text)
+        // Cloned voice: stream it, so the first words play while the rest is still being generated.
+        if s.voiceEngine == .cloned, s.voiceProfile != nil, engine.voiceAvailable, case .running = engine.state {
+            pending.append(.stream(text, s))
+            pump()
+            return
+        }
         let job = Task<Prepared?, Never> { @MainActor in
             TurnClock.mark("voice: start \(text.prefix(30))")
             guard let audio = await self.voice.synthesize(text, settings: s), gen == self.generation else { return nil }
             TurnClock.mark(String(format: "voice: done (%.1fs of audio)", Double(audio.frameLength) / audio.format.sampleRate))
             return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
         }
-        pending.append(job)
+        pending.append(.prepared(job))
         pump()
     }
 
@@ -132,8 +144,14 @@ final class SpeechPipeline: ObservableObject {
                     if Date().timeIntervalSince1970 < liveEnd { try? await Task.sleep(for: .milliseconds(40)); continue }
                     break
                 }
-                let job = self.pending.removeFirst()
-                guard let item = await job.value, gen == self.generation else { continue }
+                let next = self.pending.removeFirst()
+                if case .stream(let text, let s) = next {
+                    let end = await self.playStream(text, settings: s, gen: gen, after: liveEnd)
+                    guard gen == self.generation else { return }
+                    liveEnd = max(liveEnd, end)
+                    continue
+                }
+                guard case .prepared(let job) = next, let item = await job.value, gen == self.generation else { continue }
                 if !self.queued.isEmpty { self.queued.removeFirst() }
                 self.nowSaying = item.text
                 self.setSpeaking(true)
@@ -170,6 +188,63 @@ final class SpeechPipeline: ObservableObject {
                 self.setSpeaking(false)
             }
         }
+    }
+
+    /// Streams one sentence in the cloned voice. Returns the wall time when its audio finishes.
+    private func playStream(_ text: String, settings s: AppSettings, gen: Int, after previousEnd: Double) async -> Double {
+        guard let profile = s.voiceProfile else { return previousEnd }
+        let live = avatar.isLive
+        var end = max(previousEnd, Date().timeIntervalSince1970)
+        var first = true
+        TurnClock.mark("voice stream: start \(text.prefix(30))")
+        do {
+            for try await chunk in engine.streamVoice(text, model: s.cloneModel, reference: profile.referenceFile,
+                                                      referenceText: profile.referenceText, live: live) {
+                guard gen == generation else { return end }
+                guard let buf = PCM.read(chunk.wav) else { continue }
+                try? FileManager.default.removeItem(at: chunk.wav)
+                let now = Date().timeIntervalSince1970
+                if first {
+                    TurnClock.mark(String(format: "voice: first audio ready (%.1fs chunk)", chunk.seconds))
+                    if !queued.isEmpty { queued.removeFirst() }
+                    nowSaying = text
+                    setSpeaking(true)
+                    first = false
+                }
+                if live, let start = chunk.startTime {
+                    // Continuing pieces are appended straight after the previous one for gapless audio;
+                    // a fresh start is scheduled for the moment its frames are due.
+                    if chunk.contiguous, end - now > 0.03 {
+                        primary.enqueue(buf)
+                        if monitorEnabled { monitor.enqueue(buf) }
+                    } else {
+                        TurnClock.mark(String(format: "face: speech starts in %.2fs", start - now))
+                        primary.schedule(buf, atWallTime: start)
+                        if monitorEnabled { monitor.schedule(buf, atWallTime: start) }
+                    }
+                    end = max(end, start + chunk.seconds)
+                } else {
+                    // Built-in face: queue the audio and move the mouth when this piece begins.
+                    let startAt = max(now + primary.outputLatency, end)
+                    primary.enqueue(buf)
+                    if monitorEnabled { monitor.enqueue(buf) }
+                    let env = PCM.envelope(buf)
+                    let delay = startAt - now
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(max(0, delay - 0.02)))
+                        guard gen == self.generation else { return }
+                        self.avatar.begin(envelope: env, frames: nil, clipFPS: 25, delay: 0.02)
+                    }
+                    end = startAt + chunk.seconds
+                }
+            }
+        } catch {
+            voice.lastError = "Cloned voice: \(error.localizedDescription)"
+            TurnClock.mark("voice stream failed: \(error.localizedDescription)")
+        }
+        if first, !queued.isEmpty { queued.removeFirst() }
+        onSpoken?(text)
+        return end
     }
 
     private func setSpeaking(_ v: Bool) {

@@ -117,8 +117,9 @@ final class LiveStream: @unchecked Sendable {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         if ok != 0 { close(s); return false }
-        var size: Int32 = 4 * 1024 * 1024
+        var size: Int32 = 1024 * 1024
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        Diagnostics.log("Live stream connected")
         fd = s
         return true
     }

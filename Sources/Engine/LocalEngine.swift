@@ -132,6 +132,47 @@ final class LocalEngine: ObservableObject {
         Diagnostics.log("Voice model warmed")
     }
 
+    struct VoiceChunk {
+        let wav: URL
+        let seconds: Double
+        let startTime: Double?   // on the live avatar's clock (wall time), when live
+        let contiguous: Bool     // continues the previous chunk with no gap
+    }
+
+    /// Generates speech in the cloned voice and yields it in small pieces as soon as each is ready.
+    /// With `live`, each piece is also spliced into the live avatar's timeline.
+    func streamVoice(_ text: String, model: String, reference: String, referenceText: String, live: Bool) -> AsyncThrowingStream<VoiceChunk, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task { @MainActor in
+                do {
+                    guard await self.ensureRunning() else { throw EngineError.message("The local engine isn't running") }
+                    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/voice/stream")!)
+                    req.httpMethod = "POST"
+                    req.setValue(self.token, forHTTPHeaderField: "X-DA-Token")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.timeoutInterval = 120
+                    req.httpBody = try JSONSerialization.data(withJSONObject: [
+                        "text": text, "model": model, "ref_audio": reference, "ref_text": referenceText,
+                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25,
+                    ])
+                    let (bytes, _) = try await URLSession.shared.bytes(for: req)
+                    for try await line in bytes.lines {
+                        guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
+                        if let err = obj["error"] as? String { throw EngineError.message(err) }
+                        if obj["done"] != nil { break }
+                        guard let path = obj["wav"] as? String else { continue }
+                        continuation.yield(VoiceChunk(wav: URL(fileURLWithPath: path), seconds: obj["seconds"] as? Double ?? 0,
+                                                      startTime: obj["start_time"] as? Double, contiguous: obj["contiguous"] as? Bool ?? false))
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
     func loadAvatar(photo: String) async throws {
         avatarLoaded = false
         _ = try await post("/avatar/load", ["photo": photo], timeout: 180)

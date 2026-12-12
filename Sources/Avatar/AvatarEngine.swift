@@ -140,7 +140,9 @@ final class AvatarEngine: @unchecked Sendable {
         var subject: CIImage?
         if currentMode == .passthrough, let pass {
             subject = pass
-        } else if let liveStream, liveStream.hasFrames {
+        } else if let liveStream {
+            // Realistic mode: show the stream; until frames arrive, show your still photo — never the
+            // simple built-in jaw animation.
             subject = liveStream.image(at: Date().timeIntervalSince1970)
         } else {
             let t = now - t0
