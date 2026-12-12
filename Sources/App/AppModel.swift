@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Combine
 import EventKit
 import Speech
 import SwiftUI
@@ -13,12 +14,17 @@ final class AppModel: ObservableObject {
     @Published private(set) var faceFound = false
     @Published var neuralStatus = ""
     @Published private(set) var claudeStatus = "Checking…"
+    /// Avatar level, XP and unlocks (see AvatarProgress), and the latest improvement to celebrate.
+    @Published private(set) var progress = AvatarProgress(xp: 0, level: 1, levelFloor: 0, nextLevelAt: 100, unlocks: [], version: 1)
+    @Published var levelUp: LevelUp?
+    private var progressWatch: AnyCancellable?
 
     let engine = LocalEngine()
     let voice = VoiceSynth()
     let voiceLab = VoiceLab()
     let faceLab = FaceLab()
     let training = TrainingStudio()
+    let performance = PerformanceMonitor()
     let avatar = AvatarEngine()
     let camera = VirtualCameraFeeder()
     let cameraInstaller = CameraExtensionInstaller()
@@ -38,7 +44,12 @@ final class AppModel: ObservableObject {
         if settings.cloneModel == "mlx-community/chatterbox-fp16" { settings.cloneModel = "mlx-community/chatterbox-turbo-8bit" }
         voice.engine = engine
         let eng = engine
-        knowledge.store.batchEmbed = { texts in await eng.embed(texts) }
+        let perf = performance
+        knowledge.store.batchEmbed = { texts in
+            // Wait while the avatar needs the Mac's full attention (see PerformanceMonitor).
+            for _ in 0..<600 { if await MainActor.run(body: { perf.holdBackground }) { try? await Task.sleep(for: .seconds(1)) } else { break } }
+            return await eng.embed(texts)
+        }
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
         knowledge.onConnectorsChanged = { [unowned self] in
             Diagnostics.log("Connectors for the avatar: \(self.knowledge.usableServers.filter { self.mcpAllowed($0) }.map(\.name))")
@@ -54,6 +65,13 @@ final class AppModel: ObservableObject {
         loadPortrait()
         avatar.start()
         training.engine = engine
+        performance.app = self
+        performance.start()
+        // Every time the motion library is rebuilt (new recordings learned), see what improved.
+        progressWatch = training.$library.dropFirst().removeDuplicates().sink { [weak self] _ in
+            Task { @MainActor in self?.refreshProgress() }
+        }
+        refreshProgress(announce: false)
         training.ownerName = settings.ownerName
         // A guided reading session exists to improve the voice; other recordings only if there's no voice yet.
         training.onVoiceMaterial = { [unowned self] s in
@@ -240,7 +258,41 @@ final class AppModel: ObservableObject {
         neuralStatus = ""
     }
 
+    /// Recomputes the avatar's level and, if it improved, raises a celebration and bumps its version.
+    func refreshProgress(announce: Bool = true) {
+        let d = UserDefaults.standard
+        var p = AvatarProgress.compute(app: self)
+        let seen = Set(d.stringArray(forKey: "seenUnlocks") ?? [])
+        let now = Set(p.unlocks.filter(\.unlocked).map(\.id))
+        let seenLevel = d.integer(forKey: "seenLevel")
+        let seenXP = d.integer(forKey: "seenXP")
+        var version = d.integer(forKey: "avatarVersion")
+        if version == 0 {
+            // First run of the progress system: start from what's already been learned.
+            version = 1 + training.sessions.filter { $0.state == "done" }.count
+            d.set(version, forKey: "avatarVersion")
+        }
+        let fresh = now.subtracting(seen)
+        let improved = !fresh.isEmpty || p.xp >= seenXP + 20 || p.level > seenLevel
+        if improved && seenLevel > 0 { version += 1; d.set(version, forKey: "avatarVersion") }
+        p.version = version
+        progress = p
+        if improved {
+            let abilities = p.unlocks.filter { fresh.contains($0.id) }.map { "\($0.title): \($0.detail)" }
+            if announce || seenLevel == 0 {
+                levelUp = LevelUp(level: p.level, title: p.title, leveledUp: p.level > seenLevel, version: version,
+                                  newAbilities: seenLevel == 0 ? p.unlocks.filter(\.unlocked).map(\.title) : abilities)
+                Diagnostics.log("Avatar improved: level \(p.level), v\(version), new: \(fresh.sorted())")
+            }
+            d.set(Array(now), forKey: "seenUnlocks")
+            d.set(p.level, forKey: "seenLevel")
+            d.set(p.xp, forKey: "seenXP")
+        }
+    }
+
     private func settingsChanged(from old: AppSettings) {
+        if old.voiceProfile != settings.voiceProfile || old.portraitPath != settings.portraitPath
+            || old.portraitVideoPath != settings.portraitVideoPath { refreshProgress() }
         if old.voiceEngine != settings.voiceEngine || old.systemVoiceID != settings.systemVoiceID || old.speechRate != settings.speechRate
             || old.voiceProfile != settings.voiceProfile || old.cloneSpeed != settings.cloneSpeed { pipeline.warmFillers() }
         if old.chatModel != settings.chatModel || old.ownerName != settings.ownerName || old.speakingStyle != settings.speakingStyle {

@@ -541,6 +541,25 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
                             totalETA: thisETA.map { $0 + rest + 5 }, stage: stage)
     }
 
+    var isLearning: Bool { activity != nil }
+    /// Paused by the performance governor (not by the owner); resumes by itself.
+    @Published private(set) var heldForPerformance = false
+
+    func holdForPerformance(_ hold: Bool) {
+        if hold {
+            guard isLearning, !paused, !heldForPerformance else { return }
+            heldForPerformance = true
+            paused = true
+            let id = activity?.sessionID
+            activity = nil
+            Task { await engine?.trainCancel(id: id) }
+            status = "Learning paused to keep your avatar smooth. It continues by itself when the Mac has room."
+        } else if heldForPerformance {
+            heldForPerformance = false
+            resume()
+        }
+    }
+
     /// Frees the Mac now; the remaining recordings wait until `resume()`.
     func pause() {
         paused = true
@@ -552,6 +571,7 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
 
     func resume() {
         paused = false
+        heldForPerformance = false
         status = ""
         processPending()
     }

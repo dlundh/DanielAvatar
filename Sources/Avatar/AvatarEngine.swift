@@ -40,6 +40,18 @@ final class AvatarEngine: @unchecked Sendable {
     private var level: CGFloat = 0
     private var live: LiveStream?
 
+    /// Display statistics since the last `takeStats()` (for the resources overlay and the performance governor).
+    struct DisplayStats { var frames = 0; var renderMs = 0.0; var late = 0; var since = CACurrentMediaTime() }
+    private var dstats = DisplayStats()
+    private var lastFrameAt: CFTimeInterval = 0
+    func takeStats() -> DisplayStats {
+        lock.lock(); defer { lock.unlock() }
+        let s = dstats
+        dstats = DisplayStats()
+        return s
+    }
+    var liveStream: LiveStream? { lock.lock(); defer { lock.unlock() }; return live }
+
     /// When set, frames come from the live neural talking-head stream.
     func setLive(_ stream: LiveStream?) {
         lock.lock()
@@ -128,6 +140,15 @@ final class AvatarEngine: @unchecked Sendable {
 
     private func renderFrame() {
         let now = CACurrentMediaTime()
+        defer {
+            let ms = (CACurrentMediaTime() - now) * 1000
+            lock.lock()
+            dstats.frames += 1
+            dstats.renderMs += ms
+            if lastFrameAt > 0, now - lastFrameAt > 1.6 / Double(AvatarShared.frameRate) { dstats.late += 1 }
+            lastFrameAt = now
+            lock.unlock()
+        }
         lock.lock()
         let seg = segment
         let idle = idleFrames, idleRate = idleFPS

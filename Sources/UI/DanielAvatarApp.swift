@@ -18,6 +18,7 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.voiceLab)
                 .environmentObject(app.faceLab)
                 .environmentObject(app.training)
+                .environmentObject(app.performance)
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }

@@ -19,6 +19,7 @@ struct TrainingView: View {
                 RecordingPanel()
             } else {
                 LearningCard()
+                ProgressSection()
                 learnedSection
                 suggestionsSection
                 sessionsSection
@@ -196,8 +197,11 @@ struct LearningCard: View {
                 HStack {
                     Image(systemName: "pause.circle").font(.title2).foregroundStyle(.orange)
                     VStack(alignment: .leading) {
-                        Text("Learning is paused").font(.headline)
-                        Text("\(TrainingStudio.minutes(studio.pendingSeconds)) of recordings are waiting. Your Mac is free.").font(.callout).foregroundStyle(.secondary)
+                        Text(studio.heldForPerformance ? "Learning is paused to keep your avatar smooth" : "Learning is paused").font(.headline)
+                        Text(studio.heldForPerformance
+                             ? "\(TrainingStudio.minutes(studio.pendingSeconds)) of recordings are waiting. It continues by itself once the Mac has room."
+                             : "\(TrainingStudio.minutes(studio.pendingSeconds)) of recordings are waiting. Your Mac is free.")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
                     Spacer()
                     Button { studio.resume() } label: { Label("Resume", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
@@ -209,6 +213,63 @@ struct LearningCard: View {
                     .foregroundStyle(.green)
             } header: { Text("Learning now") }
         }
+    }
+}
+
+/// Level, XP and unlocks: a game of teaching your avatar.
+struct ProgressSection: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        let p = app.progress
+        Section {
+            HStack(alignment: .center, spacing: 18) {
+                ZStack {
+                    Circle().stroke(.quaternary, lineWidth: 8)
+                    Circle().trim(from: 0, to: p.fractionToNext)
+                        .stroke(AngularGradient(colors: [.purple, .blue, .teal, .purple], center: .center), style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(.easeOut(duration: 0.8), value: p.xp)
+                    VStack(spacing: 0) {
+                        Text("LEVEL").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                        Text("\(p.level)").font(.system(size: 30, weight: .bold, design: .rounded))
+                    }
+                }
+                .frame(width: 84, height: 84)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("\(p.title) · avatar v\(max(1, p.version))").font(.title3.weight(.semibold))
+                    if let next = p.nextLevelAt {
+                        Text("\(p.xp) XP · \(next - p.xp) XP to level \(p.level + 1)").font(.callout).foregroundStyle(.secondary)
+                    } else {
+                        Text("\(p.xp) XP · max level").font(.callout).foregroundStyle(.secondary)
+                    }
+                    Text("\(p.unlockedCount) of \(p.unlocks.count) abilities unlocked").font(.callout)
+                    if let n = p.nextUnlocks.first {
+                        Label("Next: \(n.title) (+\(n.xp) XP) — \(n.hint)", systemImage: "target").font(.callout).foregroundStyle(.tint)
+                    }
+                }
+            }
+            .padding(.vertical, 4)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 10)], spacing: 10) {
+                ForEach(p.unlocks) { u in
+                    VStack(spacing: 5) {
+                        Image(systemName: u.unlocked ? u.icon : "lock.fill")
+                            .font(.title2)
+                            .foregroundStyle(u.unlocked ? AnyShapeStyle(LinearGradient(colors: [.purple, .blue], startPoint: .top, endPoint: .bottom)) : AnyShapeStyle(.tertiary))
+                            .frame(height: 28)
+                        Text(u.title).font(.caption.weight(.semibold)).multilineTextAlignment(.center)
+                        Text(u.unlocked ? u.detail : u.hint).font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(3)
+                        Text(u.unlocked ? "+\(u.xp) XP ✓" : "+\(u.xp) XP").font(.caption2.weight(.semibold)).foregroundStyle(u.unlocked ? .green : .secondary)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 118)
+                    .padding(8)
+                    .background(u.unlocked ? AnyShapeStyle(Color.accentColor.opacity(0.08)) : AnyShapeStyle(.quaternary.opacity(0.35)), in: RoundedRectangle(cornerRadius: 10))
+                    .opacity(u.unlocked ? 1 : 0.75)
+                }
+            }
+            Text("Experience comes from what you teach it, not from a particular model, so your level and abilities carry over to future avatar models trained from your profile.")
+                .font(.caption).foregroundStyle(.secondary)
+        } header: { Text("Avatar level") }
     }
 }
 

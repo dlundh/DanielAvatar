@@ -419,6 +419,13 @@ def live_react(body):
     return av.react(body.get("kind", "ack"))
 
 
+def live_quality(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        return {"ok": False}
+    return av.set_quality(economy=body.get("economy"), jpeg=body.get("jpeg"))
+
+
 def live_library(body):
     av = LIVE["avatar"]
     if av is None or not av.running:
@@ -580,6 +587,7 @@ ROUTES = {
     "/live/stop": live_stop,
     "/live/react": live_react,
     "/live/library": live_library,
+    "/live/quality": live_quality,
     "/train/process": train_process,
     "/train/status": train_status,
     "/train/cancel": train_cancel,

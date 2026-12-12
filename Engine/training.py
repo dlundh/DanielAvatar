@@ -138,19 +138,12 @@ def extract(video, out_dir, kind="mixed", segments=None, progress=None, kw=None)
     scale = np.array([r[5] for r in rows], dtype=np.float32)
     valid = np.array(valid)
 
-    # speech activity (adaptive to the room's noise floor)
+    # speech activity (adaptive to the microphone's level and the room's noise floor)
     rms = np.zeros(n, dtype=np.float32)
     if len(wav) >= HOP:
         m = min(n, len(wav) // HOP)
         rms[:m] = np.sqrt(np.mean(wav[: m * HOP].reshape(m, HOP) ** 2, axis=1))
-    floor = float(np.percentile(rms, 15)) if rms.any() else 0.0
-    thresh = max(0.008, floor * 3.5)
-    speaking = rms > thresh
-    # bridge short gaps between words, drop clicks
-    sp = np.convolve(speaking.astype(float), np.ones(9), mode="same") > 0
-    speaking = np.convolve(sp.astype(float), np.ones(5), mode="same") >= 3
-    if kind == "listening":
-        speaking[:] = False   # the guided listening session plays the app's own voice through the speakers
+    speaking = _speaking(rms, kind)
 
     # blinks: the upper-lid keypoints move down sharply for a few frames
     lid = exp[:, 11 * 3 + 1] + exp[:, 15 * 3 + 1]
@@ -184,6 +177,22 @@ def extract(video, out_dir, kind="mixed", segments=None, progress=None, kw=None)
     return summary
 
 
+def _speaking(rms, kind):
+    """Frames where the owner is talking. Mic levels vary a lot (a quiet built-in mic peaks around 0.01), so
+    the threshold sits between the room's quiet level and the loud end of the recording, in log terms."""
+    if kind == "listening" or not rms.any():
+        return np.zeros(len(rms), dtype=bool)   # the guided listening session plays the app's own voice
+    lo, hi = float(np.percentile(rms, 10)), float(np.percentile(rms, 95))
+    if hi < 4 * max(lo, 1e-5):
+        return np.zeros(len(rms), dtype=bool)   # no clear speech in it
+    thresh = max(0.0008, (max(lo, 1e-5) * hi) ** 0.5)
+    sp = rms > thresh
+    # bridge the short gaps between words and phrases (up to ~0.5 s), then drop isolated clicks
+    sp = np.convolve(sp.astype(float), np.ones(13), mode="same") > 0
+    sp = np.convolve(sp.astype(float), np.ones(7), mode="same") >= 4
+    return sp
+
+
 def _deltas(d, idx_ok):
     """Pose and expression offsets of a session relative to its own resting state (so different camera
     positions and days combine cleanly)."""
@@ -208,15 +217,16 @@ def build_library(train_dir, out_path):
     for name, d in sessions:
         n = len(d["pose"])
         total += n / FPS
+        kind = str(d["kind"])
+        speaking = _speaking(d["rms"], kind)   # re-derived, so improvements apply to old recordings too
+        d["speaking"] = speaking
         ok = d["valid"].astype(bool)
         # treat frames near a face miss as unusable
         ok = np.convolve(ok.astype(float), np.ones(7), mode="same") >= 7
         dpose, dexp = _deltas(d, ok)
         # drop outliers (looking away from the camera, reaching for something)
         ok &= (np.abs(dpose[:, 1]) < 14) & (np.abs(dpose[:, 0]) < 11) & (np.abs(dpose[:, 2]) < 10)
-        speaking = d["speaking"].astype(bool)
         labels = d["labels"].astype(str)
-        kind = str(d["kind"])
         blink_rates.append((len(d["blinks"]), n / FPS))
         for s, e in _runs(ok & ~speaking & np.isin(labels, ["", "listening", "relaxed"]), 2 * FPS):
             clips["listen"].append((dpose[s:e], dexp[s:e]))
@@ -227,13 +237,19 @@ def build_library(train_dir, out_path):
                 # the prompt appears at the start of the segment; skip the first 0.6 s of reading it
                 s2 = min(e - FPS // 2, s + 15)
                 expr.setdefault(lab, []).append((dpose[s2:e], dexp[s2:e]))
-        # reactions: nods while listening (pitch dips and returns within ~1 s)
+        # reactions: nods while listening — the head dips (pitch rises) by a degree or more and comes back
+        # within about a second. Small nods count; most people nod subtly on camera.
         if kind == "listening" or (~speaking).sum() > 10 * FPS:
-            pitch = dpose[:, 0]
+            pitch = _smooth(dpose[:, 0], 1.5)
+            last = -100
             for i in range(FPS, n - FPS):
-                if ok[i] and not speaking[i] and pitch[i] > 2.0 and pitch[i] == pitch[i - 10:i + 10].max() \
-                        and pitch[i - 10] < pitch[i] - 1.5 and pitch[i + 10] < pitch[i] - 1.5:
+                if i - last < 20 or not ok[i] or speaking[i]:
+                    continue
+                w = pitch[i - 10:i + 11]
+                base = np.median(pitch[max(0, i - 25):i + 26])
+                if pitch[i] == w.max() and pitch[i] - base > 1.0 and pitch[i] - w[0] > 0.9 and pitch[i] - w[-1] > 0.9:
                     clips["react"].append((dpose[i - 12:i + 18], dexp[i - 12:i + 18]))
+                    last = i
         q = ok & ~speaking
         if q.sum() > FPS * 5:
             ranges.append(np.percentile(np.abs(dpose[q]), 95, axis=0))

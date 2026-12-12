@@ -9,6 +9,7 @@ struct TalkView: View {
     @FocusState private var focused: Bool
     @AppStorage("talkChatHeight") private var chatHeight: Double = 240
     @State private var dragStart: Double?
+    @AppStorage("showResources") private var showResources = false
 
     var body: some View {
         GeometryReader { page in
@@ -23,6 +24,20 @@ struct TalkView: View {
                     .overlay(alignment: .bottomLeading) {
                         if pipeline.isSpeaking { StatusPill(text: "Speaking", color: .teal).padding(10) }
                         else if talk.thinking { StatusPill(text: talk.activity.isEmpty ? "Thinking…" : talk.activity, color: .orange).padding(10) }
+                    }
+                    .overlay(alignment: .topLeading) { LevelChip(progress: app.progress).padding(10) }
+                    .overlay(alignment: .topTrailing) {
+                        if showResources { ResourcesOverlay().padding(10) }
+                    }
+                    .overlay(alignment: .top) {
+                        if let e = app.levelUp {
+                            LevelUpBanner(event: e) { withAnimation { app.levelUp = nil } }
+                                .padding(.top, 48)
+                                .task(id: e.id) {
+                                    try? await Task.sleep(for: .seconds(12))
+                                    if app.levelUp?.id == e.id { withAnimation { app.levelUp = nil } }
+                                }
+                        }
                     }
                 HStack(spacing: 10) {
                     Button {
@@ -40,6 +55,7 @@ struct TalkView: View {
                         .disabled(!pipeline.isSpeaking && !talk.thinking)
 
                     Toggle("Speak replies", isOn: $talk.speakReplies).toggleStyle(.switch)
+                    PerformanceButton(show: $showResources)
                     if talk.handsFree {
                         Text(listener.partial.isEmpty ? (listener.muted ? "…" : "Go ahead, I'm listening.") : listener.partial)
                             .font(.callout).foregroundStyle(.secondary).lineLimit(1)

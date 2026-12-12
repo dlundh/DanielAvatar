@@ -25,6 +25,16 @@ final class LiveStream: @unchecked Sendable {
     private var fd: Int32 = -1
     private(set) var received = 0
     private var lastShown: CIImage?
+    /// Display frames that had to hold a stale face because the next rendered frame hadn't arrived (a visible stall).
+    private(set) var stalls = 0
+    private(set) var shown = 0
+    private(set) var gapSum = 0
+    func takeStats() -> (received: Int, stalls: Int, shown: Int, avgGap: Double) {
+        lock.lock(); defer { lock.unlock() }
+        let r = (received, stalls, shown, shown > 0 ? Double(gapSum) / Double(shown) : 0)
+        received = 0; stalls = 0; shown = 0; gapSum = 0
+        return r
+    }
 
     init?(info: Info) {
         guard let base = CIImage(contentsOf: URL(fileURLWithPath: info.basePath)), info.M.count == 2, info.M[0].count == 3 else { return nil }
@@ -58,6 +68,8 @@ final class LiveStream: @unchecked Sendable {
         let a = keys.filter { Double($0) <= f && Double($0) > f - 6 }.max()
         let b = keys.filter { Double($0) >= f && Double($0) < f + 6 }.min()
         let fa = a.flatMap { frames[$0] }, fb = b.flatMap { frames[$0] }
+        shown += 1
+        if let a, let b { gapSum += b - a } else if !frames.isEmpty { stalls += 1 }
         lock.unlock()
 
         var crop: CIImage?

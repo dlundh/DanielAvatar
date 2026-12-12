@@ -179,6 +179,7 @@ class LiveAvatar:
         self.rms = np.zeros(0, dtype=np.float32)   # per-frame audio level cache
         self.blink_mean = 3.8                        # seconds between blinks (owner's own rate once learned)
         self.talk_w = 0.0
+        self.economy = 0          # 0 normal; 1-2 render fewer (evenly spaced) frames when the Mac is overloaded
         self.library = None
         if library:
             try:
@@ -493,6 +494,7 @@ class LiveAvatar:
                 stride = 1 if (ms and ms < 36) else 2
                 if not speaking_soon:
                     stride += 1   # idle motion is slow: render even fewer frames, still evenly spaced
+                stride += self.economy   # the app asks for this when the Mac can't keep up
                 # Keep motion only as far ahead as rendering needs: new speech is spliced in after it, so a
                 # long lead would delay the start of every reply.
                 while self.n_motion < max(p + MIN_LEAD, self.last_rendered + 1) + batch * stride + FINAL_LAG:
@@ -599,8 +601,15 @@ class LiveAvatar:
         cv2.imwrite(path, cv2.cvtColor(self.base, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
         self.base_path = path
 
+    def set_quality(self, economy=None, jpeg=None):
+        if economy is not None:
+            self.economy = int(max(0, min(2, economy)))
+        if jpeg is not None:
+            self.jpeg_quality = int(max(60, min(95, jpeg)))
+        return {"economy": self.economy, "jpeg": self.jpeg_quality}
+
     def info_dict(self):
         h, w = self.base.shape[:2]
         return {"poses": {k: v for k, v in self.poses.items() if v}, "t0": self.t0, "fps": FPS, "socket": self.sock_path, "width": w, "height": h,
                 "base": getattr(self, "base_path", ""), "M": np.asarray(self.M, dtype=float)[:2, :].tolist(),
-                "backend": self.av.backend, **self.stats, "playhead": self.playhead() if self.t0 else 0}
+                "backend": self.av.backend, **self.stats, "economy": self.economy, "playhead": self.playhead() if self.t0 else 0}
