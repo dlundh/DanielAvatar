@@ -15,6 +15,9 @@ final class LocalEngine: ObservableObject {
     @Published private(set) var avatarLoaded = false
 
     private var process: Process?
+    /// The voice model runs in its own process so it never competes with the live face for Python's GIL.
+    private var voiceProcess: Process?
+    let voicePort = 47812
     let port = 47811
     let token = UUID().uuidString
     private var serverScript: URL? { Bundle.main.url(forResource: "engine_server", withExtension: "py", subdirectory: "Engine") }
@@ -77,12 +80,19 @@ final class LocalEngine: ObservableObject {
         }
         do { try p.run() } catch { state = .failed(error.localizedDescription); return }
         process = p
-        try? String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
+        startVoiceProcess(script: serverScript)
+        try? String([p.processIdentifier, voiceProcess?.processIdentifier ?? 0].map(String.init).joined(separator: "\n"))
+            .write(to: pidFile, atomically: true, encoding: .utf8)
         for _ in 0..<60 {
             try? await Task.sleep(for: .milliseconds(500))
             if let h = try? await get("/health") {
                 voiceAvailable = h["voice_available"] as? Bool ?? false
                 avatarAvailable = h["avatar_available"] as? Bool ?? false
+                // Wait for the separate voice process too (it loads its own Python runtime).
+                for _ in 0..<40 {
+                    if (try? await get("/health", port: voicePort)) != nil { break }
+                    try? await Task.sleep(for: .milliseconds(500))
+                }
                 state = .running
                 return
             }
@@ -90,19 +100,39 @@ final class LocalEngine: ObservableObject {
         state = .failed("Engine didn't answer. See engine.log")
     }
 
+    private func startVoiceProcess(script: URL) {
+        let v = Process()
+        v.executableURL = python
+        v.arguments = [script.path]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = Paths.toolPATH
+        env["DA_ENGINE_TOKEN"] = token
+        env["DA_ENGINE_PORT"] = String(voicePort)
+        env["PYTHONUNBUFFERED"] = "1"
+        v.environment = env
+        v.currentDirectoryURL = Paths.support
+        let log = Paths.support.appendingPathComponent("voice-engine.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        if let h = try? FileHandle(forWritingTo: log) { v.standardOutput = h; v.standardError = h }
+        try? v.run()
+        voiceProcess = v
+    }
+
     func stop() {
         avatarLoaded = false
         let p = process
         process = nil
         p?.terminate()
+        voiceProcess?.terminate()
+        voiceProcess = nil
         try? FileManager.default.removeItem(at: pidFile)
         if isInstalled { state = .stopped }
     }
 
     /// An engine left over from an earlier run of the app would hold the port; end it first.
     private func killStaleEngine() {
-        guard process == nil, let text = try? String(contentsOf: pidFile, encoding: .utf8), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
-        kill(pid, SIGTERM)
+        guard process == nil, let text = try? String(contentsOf: pidFile, encoding: .utf8) else { return }
+        for line in text.split(whereSeparator: \.isNewline) { if let pid = Int32(line), pid > 0 { kill(pid, SIGTERM) } }
         try? FileManager.default.removeItem(at: pidFile)
         Thread.sleep(forTimeInterval: 0.4)
     }
@@ -146,14 +176,14 @@ final class LocalEngine: ObservableObject {
             let task = Task { @MainActor in
                 do {
                     guard await self.ensureRunning() else { throw EngineError.message("The local engine isn't running") }
-                    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(self.port)/voice/stream")!)
+                    var req = URLRequest(url: URL(string: "http://127.0.0.1:\(self.voicePort)/voice/stream")!)
                     req.httpMethod = "POST"
                     req.setValue(self.token, forHTTPHeaderField: "X-DA-Token")
                     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                     req.timeoutInterval = 120
                     req.httpBody = try JSONSerialization.data(withJSONObject: [
                         "text": text, "model": model, "ref_audio": reference, "ref_text": referenceText,
-                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25, "speed": speed,
+                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25, "speed": speed, "stream": false,
                     ])
                     let (bytes, _) = try await URLSession.shared.bytes(for: req)
                     for try await line in bytes.lines {
@@ -208,9 +238,16 @@ final class LocalEngine: ObservableObject {
 
     /// Splices speech into the live stream; returns the wall-clock time its first sample is due.
     func liveSpeak(wav: URL) async throws -> Double {
-        let r = try await post("/live/speak", ["wav": wav.path], timeout: 10)
+        try await liveSplice(wav: wav).start
+    }
+
+    /// Splices audio into the live face; returns when it's due and whether it directly follows the previous piece.
+    func liveSplice(wav: URL, notBefore: Double? = nil) async throws -> (start: Double, contiguous: Bool) {
+        var body: [String: Any] = ["wav": wav.path]
+        if let notBefore { body["not_before"] = notBefore }
+        let r = try await post("/live/speak", body, timeout: 10)
         guard let t = r["start_time"] as? Double else { throw EngineError.message(r["error"] as? String ?? "no start time") }
-        return t
+        return (t, r["contiguous"] as? Bool ?? false)
     }
 
     /// Embeds texts on the GPU in one batch (384-dim, normalized). nil if the engine isn't available.
@@ -264,8 +301,8 @@ final class LocalEngine: ObservableObject {
         var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
     }
 
-    private func get(_ path: String) async throws -> [String: Any] {
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+    private func get(_ path: String, port p: Int? = nil) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(p ?? port)\(path)")!)
         req.setValue(token, forHTTPHeaderField: "X-DA-Token")
         req.timeoutInterval = 2
         let (data, _) = try await URLSession.shared.data(for: req)
@@ -274,7 +311,8 @@ final class LocalEngine: ObservableObject {
 
     private func post(_ path: String, _ body: [String: Any], timeout: TimeInterval) async throws -> [String: Any] {
         guard await ensureRunning() else { throw EngineError.message("The local engine isn't running") }
-        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        let target = path.hasPrefix("/voice/") ? voicePort : port
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(target)\(path)")!)
         req.httpMethod = "POST"
         req.setValue(token, forHTTPHeaderField: "X-DA-Token")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")

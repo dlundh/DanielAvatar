@@ -7,12 +7,19 @@ struct TalkView: View {
     @EnvironmentObject var listener: SpeechListener
     @State private var input = ""
     @FocusState private var focused: Bool
+    @AppStorage("talkChatHeight") private var chatHeight: Double = 240
+    @State private var dragStart: Double?
 
     var body: some View {
-        HSplitView {
-            VStack(spacing: 12) {
-                AvatarPreview(engine: app.avatar)
-                    .aspectRatio(16 / 9, contentMode: .fit)
+        GeometryReader { page in
+        let videoWidth = page.size.width - 32
+        let videoHeight = max(180, min(videoWidth * 9 / 16, page.size.height - chatHeight - 130))
+        VStack(spacing: 0) {
+            // The avatar across the full width; the chat sits below and can be resized by its handle.
+            VStack(spacing: 10) {
+                AvatarPreview(engine: app.avatar, fill: true)
+                    .frame(width: videoWidth, height: videoHeight)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
                     .overlay(alignment: .bottomLeading) {
                         if pipeline.isSpeaking { StatusPill(text: "Speaking", color: .teal).padding(10) }
                         else if talk.thinking { StatusPill(text: talk.activity.isEmpty ? "Thinking…" : talk.activity, color: .orange).padding(10) }
@@ -33,22 +40,35 @@ struct TalkView: View {
                         .disabled(!pipeline.isSpeaking && !talk.thinking)
 
                     Toggle("Speak replies", isOn: $talk.speakReplies).toggleStyle(.switch)
+                    if talk.handsFree {
+                        Text(listener.partial.isEmpty ? (listener.muted ? "…" : "Go ahead, I'm listening.") : listener.partial)
+                            .font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    }
                     Spacer()
+                    if let err = listener.lastError ?? app.voice.lastError {
+                        Text(err).font(.caption).foregroundStyle(.orange).lineLimit(1)
+                    }
                 }
-                if talk.handsFree {
-                    Text(listener.partial.isEmpty ? (listener.muted ? "…" : "Go ahead, I'm listening.") : listener.partial)
-                        .font(.callout).foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .lineLimit(2)
-                }
-                if let err = listener.lastError ?? app.voice.lastError {
-                    Text(err).font(.caption).foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Spacer(minLength: 0)
             }
-            .padding()
-            .frame(minWidth: 420, idealWidth: 560)
+            .padding([.horizontal, .top])
+            .padding(.bottom, 8)
 
+            // Drag handle between the video and the chat.
+            ZStack {
+                Divider()
+                Capsule().fill(.tertiary).frame(width: 40, height: 5)
+            }
+            .frame(height: 12)
+            .contentShape(Rectangle())
+            .onHover { inside in if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() } }
+            .gesture(DragGesture(minimumDistance: 1)
+                .onChanged { g in
+                    if dragStart == nil { dragStart = chatHeight }
+                    chatHeight = min(600, max(120, (dragStart ?? chatHeight) - g.translation.height))
+                }
+                .onEnded { _ in dragStart = nil })
+
+            // Conversation below.
             VStack(spacing: 0) {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -62,7 +82,8 @@ struct TalkView: View {
                             }
                             ForEach(talk.messages) { m in MessageBubble(message: m).id(m.id) }
                         }
-                        .padding()
+                        .padding(.horizontal)
+                        .padding(.vertical, 8)
                     }
                     .onChange(of: talk.messages) { _, msgs in if let last = msgs.last { proxy.scrollTo(last.id, anchor: .bottom) } }
                 }
@@ -70,7 +91,7 @@ struct TalkView: View {
                 HStack(alignment: .bottom) {
                     TextField("Message your avatar…", text: $input, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .lineLimit(1...6)
+                        .lineLimit(1...4)
                         .focused($focused)
                         .onSubmit(send)
                     Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
@@ -83,7 +104,8 @@ struct TalkView: View {
                 }
                 .padding(12)
             }
-            .frame(minWidth: 380)
+            .frame(minHeight: 100, maxHeight: .infinity)
+        }
         }
         .onAppear { focused = true }
     }

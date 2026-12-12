@@ -102,9 +102,13 @@ final class SpeechPipeline: ObservableObject {
         let gen = generation
         let s = settings()
         queued.append(text)
-        // Cloned voice: stream it, so the first words play while the rest is still being generated.
+        // Cloned voice: voiced in short phrases so each is ready before the previous one finishes playing.
         if s.voiceEngine == .cloned, s.voiceProfile != nil, engine.voiceAvailable, case .running = engine.state {
-            pending.append(.stream(text, s, actions))
+            queued.removeLast()
+            for (i, phrase) in SentenceSplitter.phrases(text).enumerated() {
+                queued.append(phrase)
+                pending.append(.stream(phrase, s, i == 0 ? actions : []))
+            }
             pump()
             return
         }
@@ -206,11 +210,21 @@ final class SpeechPipeline: ObservableObject {
         var first2 = true
         TurnClock.mark("voice stream: start \(text.prefix(30))")
         do {
-            for try await chunk in engine.streamVoice(text, model: s.cloneModel, reference: profile.referenceFile,
-                                                      referenceText: profile.referenceText, speed: s.cloneSpeed, live: live) {
+            for try await raw in engine.streamVoice(text, model: s.cloneModel, reference: profile.referenceFile,
+                                                    referenceText: profile.referenceText, speed: s.cloneSpeed, live: false) {
                 guard gen == generation else { return end }
-                guard let buf = PCM.read(chunk.wav) else { continue }
-                try? FileManager.default.removeItem(at: chunk.wav)
+                guard let buf = PCM.read(raw.wav) else { continue }
+                // The voice runs in its own process; splice its audio into the live face here.
+                var chunk = raw
+                // A short opening phrase with more still coming starts a little later, giving the next phrase
+                // time to be voiced so the reply plays without a gap.
+                let opening = previousEnd < Date().timeIntervalSince1970 && first && !pending.isEmpty && raw.seconds < 2.6
+                let notBefore: Double? = opening ? Date().timeIntervalSince1970 + 1.2 + (2.6 - raw.seconds) * 0.5 : nil
+                if live, let spliced = try? await engine.liveSplice(wav: raw.wav, notBefore: notBefore) {
+                    chunk = LocalEngine.VoiceChunk(wav: raw.wav, seconds: raw.seconds, startTime: spliced.start, contiguous: spliced.contiguous)
+                }
+                try? FileManager.default.removeItem(at: raw.wav)
+                guard gen == generation else { return end }
                 let now = Date().timeIntervalSince1970
                 if first {
                     TurnClock.mark(String(format: "voice: first audio ready (%.1fs chunk)", chunk.seconds))

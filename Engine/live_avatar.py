@@ -35,9 +35,9 @@ log = logging.getLogger("live")
 
 SEQ = 80             # motion model window (frames)
 STEP = 10            # new frames per motion step (online mode)
-FINAL_LAG = 12       # frames at the end of the motion buffer that can still be smoothed; render behind them
+FINAL_LAG = 8        # frames at the end of the motion buffer that can still be smoothed; render behind them
 MIN_LEAD = 9         # never start rendering a frame due sooner than this (a batch takes ~0.2 s)
-RENDER_LEAD = 18     # don't render further ahead than this
+RENDER_LEAD = 16     # don't render further ahead than this
 
 # Head poses the avatar can hold (degrees; yaw < 0 turns to its left, pitch < 0 looks up).
 POSES = {
@@ -172,12 +172,14 @@ class LiveAvatar:
         if len(self.audio) < need:
             self.audio = np.concatenate([self.audio, np.zeros(need - len(self.audio), dtype=np.float32)])
 
-    def add_speech(self, wav):
+    def add_speech(self, wav, not_before=None):
         """Splices speech into the timeline right after anything already scheduled (sample-exact, so
         streamed chunks join without gaps), or as soon as possible if nothing is. Returns the wall-clock
         time its first sample is due and whether it directly continues the previous chunk."""
         with self.lock:
             earliest = (self.n_motion + 1) * HOP25
+            if not_before:
+                earliest = max(earliest, int((not_before - self.t0) * SR))
             start = max(earliest, self.speech_end_sample)
             contiguous = start == self.speech_end_sample and start > 0
             end = start + len(wav)
@@ -320,17 +322,28 @@ class LiveAvatar:
                     continue
                 p = max(0, self.playhead())
                 # motion must stay ahead of what we render, plus the frames that may still be smoothed
-                while self.n_motion < max(p, self.last_rendered) + RENDER_LEAD + FINAL_LAG + batch:
+                # Even cadence: every frame if the Mac keeps up with 25 fps, otherwise every other frame
+                # (12.5 fps, evenly spaced, which the app blends smoothly). Uneven skipping looked choppy.
+                ms = self.stats["ms_per_frame"]
+                speaking_soon = self.speech_end_sample > (p - FPS) * HOP25
+                stride = 1 if (ms and ms < 36) else 2
+                if not speaking_soon:
+                    stride += 1   # idle motion is slow: render even fewer frames, still evenly spaced
+                # Keep motion only as far ahead as rendering needs: new speech is spliced in after it, so a
+                # long lead would delay the start of every reply.
+                while self.n_motion < max(p + MIN_LEAD, self.last_rendered + 1) + batch * stride + FINAL_LAG:
                     self._step_motion()
                 final_limit = self.n_motion - FINAL_LAG
-                first = max(self.last_rendered + 1, p + MIN_LEAD)
-                if first > p + RENDER_LEAD or first + batch > final_limit:
+                first = max(self.last_rendered + stride, p + MIN_LEAD)
+                if first % stride:
+                    first += stride - first % stride
+                ids = [first + j * stride for j in range(batch)]
+                if first > p + RENDER_LEAD or ids[-1] >= final_limit:
                     time.sleep(0.004)
                     continue
                 skipped = first - (self.last_rendered + 1)
                 if skipped > 0 and self.last_rendered >= 0:
                     self.stats["skipped"] += skipped
-                ids = list(range(first, first + batch))
                 t = time.perf_counter()
                 kp = [self.ms(x_s, self._motion_at(k), **self._pose_for(k)) for k in ids]
                 imgs = self.render([f_s0] * len(ids), np.concatenate([k[0] for k in kp]).astype(np.float32),
@@ -339,11 +352,6 @@ class LiveAvatar:
                 self.stats["ms_per_frame"] = round(0.8 * self.stats["ms_per_frame"] + 0.2 * dt, 1) if self.stats["rendered"] else round(dt, 1)
                 self.stats["rendered"] += len(ids)
                 self.last_rendered = ids[-1]
-                # Idle (no speech near the playhead): render about half the frames. Idle motion is slow, so the
-                # app's blending keeps it smooth and the Mac stays cooler. While speaking, the face gets priority.
-                speaking_soon = self.speech_end_sample > (p - FPS) * HOP25
-                if not speaking_soon:
-                    time.sleep(0.16)
                 for k, img in zip(ids, imgs):
                     try:
                         self.out_q.put_nowait((k, img))

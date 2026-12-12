@@ -160,7 +160,9 @@ def voice_stream(handler, body):
         try:
             kwargs = {"text": body["text"]}
             model = _voice_model(body, kwargs)
-            if hasattr(model, "stream_generate"):
+            # Whole sentences by default: this model's streaming mode re-processes the sentence for every
+            # chunk, which falls behind real time on long sentences and leaves gaps in the speech.
+            if body.get("stream") and hasattr(model, "stream_generate"):
                 gen = model.stream_generate(chunk_size=int(body.get("chunk_size", 25)), **kwargs)
             else:
                 gen = model.generate(**kwargs)
@@ -299,7 +301,7 @@ def live_speak(body):
     av = LIVE["avatar"]
     if av is None or not av.running:
         raise RuntimeError("live avatar not started")
-    return av.add_speech(_read_wav16k(body["wav"]))
+    return av.add_speech(_read_wav16k(body["wav"]), not_before=body.get("not_before"))
 
 
 EMBED = {"model": None, "tok": None, "dev": None, "lock": threading.Lock(), "last": 0.0}

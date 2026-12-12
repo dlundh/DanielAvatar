@@ -107,12 +107,14 @@ struct RootView: View {
 /// Live view of the avatar exactly as the virtual camera sends it.
 struct AvatarPreview: NSViewRepresentable {
     let engine: AvatarEngine
+    /// Fill the whole view (cropping the edges) instead of letterboxing.
+    var fill = false
 
     func makeNSView(context: Context) -> NSView {
         let v = NSView()
         v.wantsLayer = true
         let layer = CALayer()
-        layer.contentsGravity = .resizeAspect
+        layer.contentsGravity = fill ? .resizeAspectFill : .resizeAspect
         layer.backgroundColor = NSColor.black.cgColor
         layer.cornerRadius = 12
         layer.masksToBounds = true

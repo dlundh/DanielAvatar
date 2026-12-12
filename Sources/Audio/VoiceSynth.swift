@@ -158,6 +158,34 @@ struct SentenceSplitter {
         return nil
     }
 
+    /// Splits a long sentence at natural pauses (commas, semicolons, dashes, "and"/"but"/"so"/"because")
+    /// into pieces of roughly a dozen words, so each piece is quick to voice and speech never runs dry.
+    static func phrases(_ sentence: String, maxWords: Int = 14) -> [String] {
+        let words = sentence.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard words.count > maxWords else { return [sentence] }
+        var out: [String] = []
+        var current: [String] = []
+        let joiners: Set<String> = ["and", "but", "so", "because", "which", "while", "then", "or"]
+        for (i, w) in words.enumerated() {
+            let lower = w.lowercased()
+            let remaining = words.count - i
+            // Break before a joining word, or after punctuation, once the piece has some substance.
+            if current.count >= 6, remaining >= 4, joiners.contains(lower) {
+                out.append(current.joined(separator: " ")); current = []
+            }
+            current.append(w)
+            let punct = w.last.map { ",;:—".contains($0) } ?? false
+            if (current.count >= 6 && punct && remaining > 3) || current.count >= maxWords + 4 {
+                out.append(current.joined(separator: " ")); current = []
+            }
+        }
+        if !current.isEmpty {
+            if current.count < 3, let last = out.popLast() { out.append(last + " " + current.joined(separator: " ")) }
+            else { out.append(current.joined(separator: " ")) }
+        }
+        return out
+    }
+
     /// Strips markdown and symbols that shouldn't be read aloud.
     static func clean(_ s: String) -> String {
         var t = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
