@@ -20,6 +20,7 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.engine.stop() }
         }
         .windowToolbarStyle(.unified)
         .commands {

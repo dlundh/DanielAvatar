@@ -127,24 +127,49 @@ struct AvatarVoiceView: View {
             } header: { Text("Voice") }
 
             Section {
-                HStack {
+                HStack(alignment: .top, spacing: 10) {
+                    Circle().fill(engineColor).frame(width: 10, height: 10).padding(.top, 5)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(engineStatus).font(.headline)
-                        Text("Optional, free, and fully on this Mac: voice cloning (mlx-audio, Chatterbox model) and the neural talking head (ampixa-talkinghead). Downloads about 2–3 GB of models the first time.")
-                            .font(.caption).foregroundStyle(.secondary)
+                        Text(engineTitle).font(.headline)
+                        if case .running = engine.state {
+                            HStack(spacing: 14) {
+                                Label("Voice cloning", systemImage: engine.voiceAvailable ? "checkmark.circle.fill" : "xmark.circle")
+                                    .foregroundStyle(engine.voiceAvailable ? .green : .orange)
+                                Label("Neural talking head", systemImage: engine.avatarAvailable ? "checkmark.circle.fill" : "xmark.circle")
+                                    .foregroundStyle(engine.avatarAvailable ? .green : .orange)
+                            }
+                            .font(.callout)
+                        }
+                        Text(engineSubtitle).font(.caption).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if engine.installing { ProgressView().controlSize(.small) }
-                    if !engine.isInstalled {
-                        Button("Install") { Task { await engine.install() } }.disabled(engine.installing)
+                    if engine.installing {
+                        ProgressView().controlSize(.small)
+                        Text("Installing…").font(.callout).foregroundStyle(.secondary)
+                    } else if !engine.isInstalled {
+                        Button("Install") { Task { await engine.install() } }.buttonStyle(.borderedProminent)
                     } else {
-                        Button("Update") { Task { await engine.install() } }.disabled(engine.installing)
-                        Button(engine.state == .running ? "Restart" : "Start") { Task { engine.stop(); await engine.start() } }
+                        if case .running = engine.state {} else {
+                            Button("Start") { Task { await engine.start() } }.buttonStyle(.borderedProminent)
+                        }
+                        Menu("More") {
+                            Button("Restart engine") { Task { engine.stop(); await engine.start() } }
+                            Button("Check for updates and reinstall") { Task { await engine.install() } }
+                        }
+                        .fixedSize()
                     }
                 }
+                if let result = engine.lastInstallResult, !engine.installing {
+                    Label(result, systemImage: result.hasPrefix("Installed and") ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
+                        .foregroundStyle(result.hasPrefix("Installed and") ? .green : .orange)
+                        .font(.callout)
+                }
                 if !engine.installLog.isEmpty {
-                    ScrollView { Text(engine.installLog).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
-                        .frame(height: 120)
+                    DisclosureGroup("Details") {
+                        ScrollView { Text(engine.installLog).font(.caption.monospaced()).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                            .frame(height: 140)
+                    }
+                    .font(.caption)
                 }
             } header: { Text("Local AI engine") }
         }
@@ -163,13 +188,31 @@ struct AvatarVoiceView: View {
         }
     }
 
-    private var engineStatus: String {
+    private var engineColor: Color {
+        switch engine.state {
+        case .running: return .green
+        case .starting: return .yellow
+        case .failed: return .red
+        default: return .gray
+        }
+    }
+
+    private var engineTitle: String {
+        if engine.installing { return "Installing the local AI engine" }
         switch engine.state {
         case .notInstalled: return "Not installed"
-        case .stopped: return "Installed (stopped)"
-        case .starting: return "Starting…"
-        case .running: return "Running · voice \(engine.voiceAvailable ? "✓" : "–") · talking head \(engine.avatarAvailable ? "✓" : "–")"
+        case .stopped: return "Installed, not running"
+        case .starting: return "Starting… (the first start loads the models)"
+        case .running: return "Running"
         case .failed(let m): return m
+        }
+    }
+
+    private var engineSubtitle: String {
+        switch engine.state {
+        case .running: return "Free and fully on this Mac. It starts with DanielAvatar and stops when you quit."
+        case .notInstalled: return "Optional, free and fully on this Mac: voice cloning (mlx-audio, Chatterbox) and the neural talking head (ampixa-talkinghead). Downloads about 2–3 GB once."
+        default: return "Voice cloning (mlx-audio, Chatterbox) and the neural talking head (ampixa-talkinghead), on this Mac."
         }
     }
 }

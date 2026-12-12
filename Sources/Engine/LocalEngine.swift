@@ -10,6 +10,7 @@ final class LocalEngine: ObservableObject {
     @Published private(set) var avatarAvailable = false
     @Published var installLog = ""
     @Published private(set) var installing = false
+    @Published private(set) var lastInstallResult: String?
 
     private var process: Process?
     private let port = 47811
@@ -17,6 +18,7 @@ final class LocalEngine: ObservableObject {
     private var serverScript: URL? { Bundle.main.url(forResource: "engine_server", withExtension: "py", subdirectory: "Engine") }
     private var setupScript: URL? { Bundle.main.url(forResource: "engine_setup", withExtension: "sh", subdirectory: "Engine") }
     private var python: URL { Paths.engineVenv.appendingPathComponent("bin/python") }
+    private var pidFile: URL { Paths.support.appendingPathComponent("engine.pid") }
 
     var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: python.path) }
 
@@ -25,6 +27,8 @@ final class LocalEngine: ObservableObject {
     func install(components: [String] = ["voice", "avatar"]) async {
         guard let setupScript else { installLog = "Setup script missing from the app bundle."; return }
         installing = true
+        lastInstallResult = nil
+        stop()                                  // don't update packages under a running engine
         installLog = "Installing \(components.joined(separator: " and ")) into \(Paths.engineVenv.path)…\nThis downloads Python packages once; model weights download the first time each model is used.\n"
         let result = await Shell.run("/bin/bash", [setupScript.path, Paths.engineVenv.path] + components)
         installLog += result.output
@@ -32,8 +36,14 @@ final class LocalEngine: ObservableObject {
         if result.status == 0 {
             state = .stopped
             await start()
+            if case .running = state {
+                lastInstallResult = "Installed and running."
+            } else {
+                lastInstallResult = "Installed, but the engine didn't start. Open Details for the log."
+            }
         } else {
-            state = .failed("Install failed (exit \(result.status))")
+            state = .failed("Install failed (exit \(result.status)). Open Details for the log.")
+            lastInstallResult = nil
         }
     }
 
@@ -41,6 +51,7 @@ final class LocalEngine: ObservableObject {
         if case .running = state { return }
         guard isInstalled, let serverScript else { state = .notInstalled; return }
         state = .starting
+        killStaleEngine()
         let p = Process()
         p.executableURL = python
         p.arguments = [serverScript.path]
@@ -56,7 +67,7 @@ final class LocalEngine: ObservableObject {
         if let h = try? FileHandle(forWritingTo: log) { p.standardOutput = h; p.standardError = h }
         p.terminationHandler = { [weak self] proc in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.process === proc else { return }   // ignore engines we already replaced
                 self.process = nil
                 if case .running = self.state { self.state = .failed("Engine stopped (exit \(proc.terminationStatus)). See engine.log") }
                 else if case .starting = self.state { self.state = .failed("Engine failed to start. See engine.log") }
@@ -64,6 +75,7 @@ final class LocalEngine: ObservableObject {
         }
         do { try p.run() } catch { state = .failed(error.localizedDescription); return }
         process = p
+        try? String(p.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
         for _ in 0..<60 {
             try? await Task.sleep(for: .milliseconds(500))
             if let h = try? await get("/health") {
@@ -77,9 +89,19 @@ final class LocalEngine: ObservableObject {
     }
 
     func stop() {
-        process?.terminate()
+        let p = process
         process = nil
+        p?.terminate()
+        try? FileManager.default.removeItem(at: pidFile)
         if isInstalled { state = .stopped }
+    }
+
+    /// An engine left over from an earlier run of the app would hold the port; end it first.
+    private func killStaleEngine() {
+        guard process == nil, let text = try? String(contentsOf: pidFile, encoding: .utf8), let pid = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)) else { return }
+        kill(pid, SIGTERM)
+        try? FileManager.default.removeItem(at: pidFile)
+        Thread.sleep(forTimeInterval: 0.4)
     }
 
     func ensureRunning() async -> Bool {

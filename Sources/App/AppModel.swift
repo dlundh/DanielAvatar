@@ -55,7 +55,7 @@ final class AppModel: ObservableObject {
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess { await calendar.refresh(icsFeeds: settings.icsFeeds) }
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()
-        if engine.isInstalled, settings.voiceEngine == .cloned || settings.renderer == .neural {
+        if engine.isInstalled {
             await engine.start()
             if settings.renderer == .neural { await prepareNeural() }
         }
