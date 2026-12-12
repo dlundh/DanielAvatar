@@ -122,17 +122,16 @@ final class TalkSession: ObservableObject {
         let index = messages.count - 1
         thinking = true
         activity = ""
-        var spokeSomething = false
 
-        // If nothing is ready to say soon, cover the pause with a short filler, like a person would.
+        // Cover a long pause the way a person would, but only when it's natural: when it starts looking
+        // something up, or when a real question takes a while. Never for "hello" or small talk.
         filler?.cancel()
-        if speakReplies {
+        spokeThisTurn = false
+        if speakReplies, Self.isSubstantive(text) {
             filler = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(1300))
-                guard !Task.isCancelled, myTurn == self.turn, !spokeSomething, !self.app.pipeline.isSpeaking else { return }
-                let line = self.activity.isEmpty ? SpeechPipeline.fillers.randomElement()! : "Let me check on that."
-                self.remember(line)
-                self.app.pipeline.sayFiller(line)
+                try? await Task.sleep(for: .milliseconds(3200))
+                guard !Task.isCancelled, myTurn == self.turn else { return }
+                self.playFiller("Hmm, good question.")
             }
         }
 
@@ -148,7 +147,7 @@ final class TalkSession: ObservableObject {
                     self.messages[index].text += piece
                     if self.speakReplies {
                         for s in splitter.push(piece) {
-                            spokeSomething = true
+                            self.spokeThisTurn = true
                             self.filler?.cancel()
                             self.remember(s)
                             self.app.pipeline.say(s)
@@ -173,6 +172,31 @@ final class TalkSession: ObservableObject {
         }
     }
 
+    private var spokeThisTurn = false
+
+    /// Short, natural phrases only — and at most one per turn.
+    private func playFiller(_ line: String) {
+        guard speakReplies, !spokeThisTurn, !app.pipeline.isSpeaking else { return }
+        spokeThisTurn = true
+        remember(line)
+        app.pipeline.sayFiller(line)
+    }
+
+    /// Claude started a lookup before saying anything: tell the person, like you would.
+    private func toolStarted() {
+        guard thinking, !spokeThisTurn else { return }
+        filler?.cancel()
+        playFiller("Let me look that up.")
+    }
+
+    /// A real question or request, as opposed to a greeting, thanks or a one-word reply.
+    static func isSubstantive(_ text: String) -> Bool {
+        let w = words(text)
+        let smallTalk: Set<String> = ["hi", "hello", "hey", "thanks", "thank", "ok", "okay", "yes", "no", "yeah", "cool", "great", "bye", "morning", "evening"]
+        if w.count <= 3, w.contains(where: smallTalk.contains) { return false }
+        return w.count >= 5 || (text.contains("?") && w.count >= 3)
+    }
+
     private func remember(_ sentence: String) {
         avatarWords.formUnion(Self.words(sentence))
         lastAvatarSpeech = Date()
@@ -190,7 +214,12 @@ final class TalkSession: ObservableObject {
     private func ensureSession() throws -> ClaudeSession {
         if let claude, claude.isRunning { return claude }
         let s = ClaudeSession()
-        s.onToolActivity = { [weak self] name in Task { @MainActor in self?.activity = AppModel.describeTool(name) } }
+        s.onToolActivity = { [weak self] name in
+            Task { @MainActor in
+                self?.activity = AppModel.describeTool(name)
+                self?.toolStarted()
+            }
+        }
         let settings = app.settings
         try s.start(app.claudeOptions(model: settings.chatModel,
                                       prompt: Persona.talkPrompt(settings, knowledge: app.knowledgeSummary)))

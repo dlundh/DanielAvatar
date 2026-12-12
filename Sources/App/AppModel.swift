@@ -48,7 +48,7 @@ final class AppModel: ObservableObject {
 
     func onLaunch() async {
         await checkClaude()
-        await MeetingCapture.verifyPermission()
+        if CGPreflightScreenCaptureAccess() { await MeetingCapture.verifyPermission() }
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess { await calendar.refresh(icsFeeds: settings.icsFeeds) }
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()

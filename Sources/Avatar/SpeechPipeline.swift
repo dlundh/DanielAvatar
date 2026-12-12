@@ -45,7 +45,7 @@ final class SpeechPipeline: ObservableObject {
 
     // MARK: fillers
 
-    static let fillers = ["Hmm, let me think.", "Good question.", "Let me check on that.", "Sure, one second."]
+    static let fillers = ["Hmm, good question.", "Let me look that up.", "Let me check on that.", "Sure, one second."]
     private var fillerCache: [String: Prepared] = [:]
     private var fillerSignature = ""
 
@@ -67,7 +67,7 @@ final class SpeechPipeline: ObservableObject {
     /// Plays a cached filler right away (no synthesis wait). Returns false if none is ready.
     @discardableResult
     func sayFiller(_ text: String) -> Bool {
-        guard let item = fillerCache[text] ?? fillerCache.values.first else { return false }
+        guard let item = fillerCache[text] else { say(text); return true }
         let job = Task<Prepared?, Never> { item }
         queued.append(item.text)
         pending.append(job)
