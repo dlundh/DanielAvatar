@@ -64,7 +64,9 @@ final class SpeechPipeline: ObservableObject {
     /// Said the instant a question ends, while the real answer is being written (see TalkSession).
     static let lookupOpeners = ["Let me check.", "Let me take a look.", "Sure, let me check."]
     static let thinkingOpeners = ["Good question.", "Hmm, let me think."]
-    static let questionOpeners = ["Okay, so.", "Hmm."]
+    /// Plain factual questions get no opener: the answer comes quickly, and a bare "Hmm" is something the
+    /// cloned voice can't say reliably (it came out as random words).
+    static let questionOpeners: [String] = []
     static let requestOpeners = ["Sure.", "Sure thing."]
     private static var allClips: [String] { fillers + lookupOpeners + thinkingOpeners + questionOpeners + requestOpeners }
     /// True when a pre-voiced clip is ready to play instantly.
@@ -96,12 +98,29 @@ final class SpeechPipeline: ObservableObject {
                     self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
                     continue
                 }
-                while self.isSpeaking || !self.pending.isEmpty { try? await Task.sleep(for: .seconds(2)) }
-                guard let audio = await self.voice.synthesize(f, settings: s), signature == self.fillerSignature else { return }
-                try? PCM.writeWAV(audio, to: file)
-                self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
+                // Voice it, then listen back: very short phrases sometimes come out as other words
+                // ("Good question" as "Quick question"). Keep only a take that says what it should.
+                for _ in 0..<3 {
+                    while self.isSpeaking || !self.pending.isEmpty { try? await Task.sleep(for: .seconds(2)) }
+                    guard let audio = await self.voice.synthesize(f, settings: s), signature == self.fillerSignature else { return }
+                    try? PCM.writeWAV(audio, to: file)
+                    if await Self.saysWhatItShould(file, f) {
+                        self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
+                        break
+                    }
+                    Diagnostics.log("Clip \"\(f)\" didn't come out right; voicing it again")
+                    try? FileManager.default.removeItem(at: file)
+                }
             }
         }
+    }
+
+    /// Transcribes a clip on-device and checks every word of the intended phrase is there.
+    static func saysWhatItShould(_ file: URL, _ phrase: String) async -> Bool {
+        func words(_ t: String) -> [String] { t.lowercased().split { !$0.isLetter }.map(String.init) }
+        guard let heard = await SpeechListener.transcribe(file) else { return true }   // can't check: keep it
+        let got = Set(words(heard))
+        return words(phrase).allSatisfy(got.contains)
     }
 
     private func stableHash(_ s: String) -> Int {
