@@ -104,6 +104,8 @@ final class TalkSession: ObservableObject {
         let fresh = newWords(in: text)
         let recentlySpoke = avatarBusy || Date().timeIntervalSince(lastAvatarSpeech) < 1.5
         if recentlySpoke, !all.isEmpty, Double(fresh.count) < max(2, Double(all.count) * 0.35) { return }
+        // A small acknowledging nod as the person finishes, like someone actually listening.
+        if app.avatar.isLive, all.count >= 5, !avatarBusy, Double.random(in: 0...1) < 0.6 { app.engine.liveReact() }
         send(text)
     }
 

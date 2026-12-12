@@ -17,6 +17,7 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.voice)
                 .environmentObject(app.voiceLab)
                 .environmentObject(app.faceLab)
+                .environmentObject(app.training)
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
@@ -47,7 +48,7 @@ struct DanielAvatarApp: App {
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case talk = "Talk", meetings = "Meetings", console = "Live Console", knowledge = "Knowledge", avatar = "Avatar & Voice", persona = "Persona", setup = "Setup"
+    case talk = "Talk", meetings = "Meetings", console = "Live Console", knowledge = "Knowledge", avatar = "Avatar & Voice", training = "Training", persona = "Persona", setup = "Setup"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -56,6 +57,7 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .console: return "dot.radiowaves.left.and.right"
         case .knowledge: return "books.vertical"
         case .avatar: return "person.crop.square.badge.camera"
+        case .training: return "figure.wave"
         case .persona: return "person.text.rectangle"
         case .setup: return "checklist"
         }
@@ -92,6 +94,7 @@ struct RootView: View {
                 case .console: ConsoleView()
                 case .knowledge: KnowledgeView()
                 case .avatar: AvatarVoiceView()
+                case .training: TrainingView()
                 case .persona: PersonaView()
                 case .setup: SetupView()
                 }

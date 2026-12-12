@@ -105,7 +105,7 @@ IDLE_POSE_GAIN = 0.55   # head motion while listening, relative to speaking: peo
 
 
 class LiveAvatar:
-    def __init__(self, photo, sock_path, head_motion=1.0, jpeg_quality=88, pose_range=None):
+    def __init__(self, photo, sock_path, head_motion=1.0, jpeg_quality=88, pose_range=None, library=None):
         self.poses = poses_from_range(pose_range) or dict(POSES)
         self.av = Avatar(photo)
         self.kw = self.av.kw
@@ -177,6 +177,14 @@ class LiveAvatar:
         self.pose_gain = IDLE_POSE_GAIN
         self.head_motion = float(head_motion)
         self.rms = np.zeros(0, dtype=np.float32)   # per-frame audio level cache
+        self.blink_mean = 3.8                        # seconds between blinks (owner's own rate once learned)
+        self.talk_w = 0.0
+        self.library = None
+        if library:
+            try:
+                self.load_library(library)
+            except Exception:
+                log.exception("live: couldn't load the motion library")
 
         self.out_q = queue.Queue(maxsize=16)
         self.client = None
@@ -243,6 +251,29 @@ class LiveAvatar:
 
     # ---------- natural behaviour ----------
 
+    def load_library(self, path):
+        """Uses the owner's own recorded motion (see training.py) for listening, talking and reactions."""
+        from training import MotionLibrary
+        lib = MotionLibrary(path, self.rng)
+        with self.lock:
+            self.library = lib if lib.usable else None
+            bpm = lib.meta.get("blinks_per_minute")
+            if bpm:
+                self.blink_mean = float(np.clip(60.0 / bpm, 2.0, 8.0))
+        log.warning("live: motion library %s (%s)", "loaded" if self.library else "has no listening clips yet",
+                    json.dumps(lib.meta.get("clips", {})))
+        return {"loaded": self.library is not None, **lib.meta}
+
+    def react(self, kind="ack"):
+        """A small listening reaction (a nod of acknowledgement) a moment from now."""
+        with self.lock:
+            f = max(self.last_rendered + 1, self.playhead() + MIN_LEAD)
+            if self.library is not None and self.library.play_overlay("react", f, 0.8):
+                return {"done": "library", "frame": f}
+            n = int(0.8 * FPS) + 2
+            self.moves.append((f, gesture_offsets([{"t": 0, "type": "nod", "dur": 0.8, "amp": 4.0}], n)))
+            return {"done": "nod", "frame": f}
+
     def _add_blink(self, f):
         """Adds a blink at frame f unless one is already close by (motion before f may be final)."""
         if f <= self.last_rendered + MIN_LEAD:
@@ -261,7 +292,8 @@ class LiveAvatar:
                 if self.rng.random() < 0.12:
                     self.blinks.append(f + len(BLINK_SEQ) + 2)   # double blink
                 self.blinks.sort()
-            self._next_blink = f + int(FPS * float(np.clip(self.rng.gamma(4.0, 0.95), 2.0, 7.0)))
+            m = self.blink_mean
+            self._next_blink = f + int(FPS * float(np.clip(self.rng.gamma(4.0, m / 4), 0.5 * m, 2.0 * m)))
         horizon = self.last_rendered - 2 * FPS
         self.blinks = [b for b in self.blinks if b > horizon]
 
@@ -308,13 +340,23 @@ class LiveAvatar:
     def _behaviour_for(self, k, steps):
         """Per-frame controls: lip openness and head-motion strength."""
         mouth = self._mouth_alpha(k)
-        target = 1.0 if mouth > 0 or self.speech_end > k - FPS else IDLE_POSE_GAIN
+        talking = mouth > 0 or self.speech_end > k - FPS
+        lib = self.library
+        # With the owner's own motion library the model's generic head motion is mostly replaced by theirs.
+        target = (0.75 if talking else 0.12) if lib is not None else (1.0 if talking else IDLE_POSE_GAIN)
         a = 1 - (1 - 0.06) ** steps          # ~0.7 s to ease between listening and speaking
         self.pose_gain += (target - self.pose_gain) * a
+        self.talk_w += ((1.0 if talking else 0.0) - self.talk_w) * a
         out = {"pose_gain": self.head_motion * self.pose_gain}
         lip = mouth * LIP_GAIN
         if lip < 0.999:
             out["vad_alpha"] = max(0.0, lip)
+        if lib is not None:
+            with self.lock:
+                dpose, dexp, dlips = lib.offsets(k, self.talk_w)
+            g = self.head_motion
+            out["delta_pitch"], out["delta_yaw"], out["delta_roll"] = (float(dpose[0]) * g, float(dpose[1]) * g, float(dpose[2]) * g)
+            out["delta_exp"] = (dexp + dlips * (1 - mouth))[None].astype(np.float32)
         return out
 
     # ---------- body language ----------
@@ -333,6 +375,8 @@ class LiveAvatar:
                     release = None if (hold or a == "look_center") else f + int(HOLD_SECONDS * FPS)
                     self.pose_events.append((f, target, release))
                     done.append(a)
+                elif self.library is not None and self.library.play_overlay(a, f):
+                    done.append(a)   # the owner's own recorded nod, smile, thinking face...
                 elif a in MOVES:
                     kind, dur, amp = MOVES[a]
                     n = int(dur * FPS) + 2
@@ -478,7 +522,8 @@ class LiveAvatar:
                 prev = self.last_rendered
                 for k in ids:
                     ctl = self._pose_for(k)
-                    ctl.update(self._behaviour_for(k, max(1, k - prev)))
+                    for key, v in self._behaviour_for(k, max(1, k - prev)).items():
+                        ctl[key] = ctl[key] + v if key.startswith("delta_") and key in ctl else v
                     prev = k
                     with self.lock:
                         step = self._blink_step(k)

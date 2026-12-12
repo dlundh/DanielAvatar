@@ -288,8 +288,9 @@ def live_start(body):
             return cur.info_dict()
         if cur is not None:
             cur.stop()
+        lib = body.get("library")
         av = LiveAvatar(body["photo"], body["socket"], head_motion=float(body.get("head_motion", 1.0)),
-                        pose_range=body.get("pose_range"))
+                        pose_range=body.get("pose_range"), library=lib if lib and os.path.exists(lib) else None)
         av.photo = body["photo"]
         av.write_base(os.path.join(os.path.dirname(body["socket"]), "live_base.jpg"))
         av.start()
@@ -411,6 +412,80 @@ def live_gesture(body):
     return av.gesture(body.get("actions", []), at=body.get("at"), hold=bool(body.get("hold")))
 
 
+def live_react(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        return {"done": None}
+    return av.react(body.get("kind", "ack"))
+
+
+def live_library(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        return {"loaded": False}
+    return av.load_library(body["path"])
+
+
+# ---------- training: learning from the owner's recordings ----------
+
+TRAIN = {"jobs": {}, "lock": threading.Lock(), "queue": [], "worker": None}
+
+
+def _train_worker():
+    import training
+    while True:
+        with TRAIN["lock"]:
+            if not TRAIN["queue"]:
+                TRAIN["worker"] = None
+                return
+            job = TRAIN["queue"].pop(0)
+        st = TRAIN["jobs"][job["id"]]
+        st.update(state="processing", started=time.time())
+
+        def progress(i, n, st=st):
+            st["frames"] = i
+            st["progress"] = round(i / n, 3) if n else None
+        try:
+            st["summary"] = training.extract(job["video"], job["out"], kind=job.get("kind", "mixed"),
+                                             segments=job.get("segments"), progress=progress)
+            st["state"] = "done"
+        except Exception as exc:
+            traceback.print_exc()
+            st.update(state="failed", error=f"{type(exc).__name__}: {exc}")
+        st["finished"] = time.time()
+
+
+def train_process(body):
+    """Queues a recording for processing (runs in the background; poll /train/status)."""
+    jid = body.get("id") or str(int(time.time() * 1000))
+    with TRAIN["lock"]:
+        TRAIN["jobs"][jid] = {"id": jid, "state": "queued", "out": body["out"]}
+        TRAIN["queue"].append({**body, "id": jid})
+        if TRAIN["worker"] is None:
+            TRAIN["worker"] = threading.Thread(target=_train_worker, daemon=True)
+            TRAIN["worker"].start()
+    return {"id": jid, "state": "queued"}
+
+
+def train_status(body):
+    jid = body.get("id")
+    if jid:
+        return TRAIN["jobs"].get(jid, {"id": jid, "state": "unknown"})
+    return {"jobs": list(TRAIN["jobs"].values())}
+
+
+def train_build(body):
+    import training
+    meta = training.build_library(body["dir"], body["out"])
+    av = LIVE["avatar"]
+    if av is not None and av.running and body.get("reload", True):
+        try:
+            meta["live"] = av.load_library(body["out"])
+        except Exception as exc:
+            meta["live_error"] = str(exc)
+    return meta
+
+
 def live_cancel(_body):
     av = LIVE["avatar"]
     if av is not None:
@@ -448,6 +523,11 @@ ROUTES = {
     "/embed": embed,
     "/live/status": live_status,
     "/live/stop": live_stop,
+    "/live/react": live_react,
+    "/live/library": live_library,
+    "/train/process": train_process,
+    "/train/status": train_status,
+    "/train/build": train_build,
     "/health": health,
     "/voice/say": voice_say,
     "/voice/warm": voice_warm,
@@ -480,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._reply(200, health())
             if self.path == "/voice/stream":
                 return voice_stream(self, body)
-            if self.path.startswith("/live/") or self.path == "/embed":
+            if self.path.startswith("/live/") or self.path.startswith("/train/") or self.path == "/embed":
                 return self._reply(200, route(body))   # the live stream has its own locking
             with LOCK:
                 return self._reply(200, route(body))

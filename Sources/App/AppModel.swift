@@ -18,6 +18,7 @@ final class AppModel: ObservableObject {
     let voice = VoiceSynth()
     let voiceLab = VoiceLab()
     let faceLab = FaceLab()
+    let training = TrainingStudio()
     let avatar = AvatarEngine()
     let camera = VirtualCameraFeeder()
     let cameraInstaller = CameraExtensionInstaller()
@@ -52,6 +53,24 @@ final class AppModel: ObservableObject {
         avatar.setInitials(from: settings.ownerName)
         loadPortrait()
         avatar.start()
+        training.engine = engine
+        training.ownerName = settings.ownerName
+        // A guided reading session exists to improve the voice; other recordings only if there's no voice yet.
+        training.onVoiceMaterial = { [unowned self] s in
+            guard s.kind == .reading || self.settings.voiceProfile == nil else { return }
+            Task { @MainActor in await self.useForVoice(s) }
+        }
+    }
+
+    /// Re-clones the voice from a training session's speech.
+    func useForVoice(_ s: TrainingStudio.Session) async {
+        guard s.hasVoice, let p = await voiceLab.analyze(s.voiceFile) else { return }
+        applyVoiceProfile(p)
+        training.markUsedForVoice(s)
+        training.status = "Your cloned voice now uses \"\(s.title)\"."
+        if settings.voiceEngine == .cloned {
+            await engine.warmVoice(model: settings.cloneModel, reference: p.referenceFile, referenceText: p.referenceText)
+        }
     }
 
     func onLaunch() async {
@@ -66,6 +85,7 @@ final class AppModel: ObservableObject {
                 await engine.warmVoice(model: settings.cloneModel, reference: p.referenceFile, referenceText: p.referenceText)
             }
             if settings.renderer == .neural { await prepareNeural() }
+            training.processPending()   // recordings added while the engine was off
         }
         talk.prewarm()
         pipeline.warmFillers()

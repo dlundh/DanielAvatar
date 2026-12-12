@@ -14,7 +14,8 @@ enum BodyLanguage {
     static let promptGuide = """
     Body language: you control your avatar's head. Put cues in double brackets anywhere in a reply and they are \
     performed (silently) when that sentence is spoken: [[look left]], [[look right]], [[look up]], [[look down]], \
-    [[look center]], [[tilt left]], [[tilt right]], [[nod]], [[double nod]], [[shake]], [[thinking]], [[smile]], [[serious]]. \
+    [[look center]], [[tilt left]], [[tilt right]], [[nod]], [[double nod]], [[shake]], [[thinking]], [[smile]], [[laugh]], [[interested]], \
+    [[concerned]], [[surprised]], [[serious]]. \
     "Left" and "right" are your own left and right. Do what the person asks when they request a movement \
     (for example "look to the left" → "[[look left]] Like this?"). Otherwise use them sparingly and naturally: \
     a [[nod]] when agreeing, [[thinking]] before a considered answer, [[look center]] to come back. Never mention the brackets.
@@ -49,7 +50,9 @@ enum BodyLanguage {
             "tilt left": "tilt_left", "tilt right": "tilt_right", "tilt": "tilt_right",
             "nod": "nod", "double nod": "double_nod", "shake": "shake", "shake head": "shake",
             "thinking": "thinking", "think": "thinking", "smile": "smile", "happy": "smile",
-            "serious": "serious", "neutral": "serious", "surprised": "surprised",
+            "serious": "serious", "neutral": "serious", "surprised": "surprised", "surprise": "surprised",
+            "laugh": "laugh", "laughing": "laugh", "chuckle": "laugh", "interested": "interested", "curious": "interested",
+            "concerned": "concerned", "worried": "concerned",
         ]
         return map[a]
     }

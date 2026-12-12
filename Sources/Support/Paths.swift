@@ -12,6 +12,10 @@ enum Paths {
     static var avatar: URL { ensure(support.appendingPathComponent("avatar", isDirectory: true)) }
     static var renders: URL { ensure(support.appendingPathComponent("renders", isDirectory: true)) }
     static var repos: URL { ensure(support.appendingPathComponent("repos", isDirectory: true)) }
+    /// Recordings the owner provides to teach the avatar how they move and sound (one folder per session).
+    static var training: URL { ensure(support.appendingPathComponent("training", isDirectory: true)) }
+    /// The motion library built from all training sessions.
+    static var motionLibrary: URL { support.appendingPathComponent("motion-library.npz") }
     static var meetings: URL { ensure(support.appendingPathComponent("meetings", isDirectory: true)) }
     static var knowledgeDB: URL { support.appendingPathComponent("knowledge.sqlite") }
     static var settingsFile: URL { support.appendingPathComponent("settings.json") }

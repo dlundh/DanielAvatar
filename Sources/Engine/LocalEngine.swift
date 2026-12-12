@@ -228,6 +228,7 @@ final class LocalEngine: ObservableObject {
             body["pose_range"] = ["yaw": pose.yaw, "yaw_left": pose.yawLeft ?? pose.yaw, "yaw_right": pose.yawRight ?? pose.yaw,
                                   "pitch_up": pose.pitchUp, "pitch_down": pose.pitchDown, "roll": pose.roll]
         }
+        if FileManager.default.fileExists(atPath: Paths.motionLibrary.path) { body["library"] = Paths.motionLibrary.path }
         let r = try await post("/live/start", body, timeout: 120)
         guard let t0 = r["t0"] as? Double, let base = r["base"] as? String, let m = r["M"] as? [[Double]] else {
             throw EngineError.message(r["error"] as? String ?? "live avatar didn't start")
@@ -283,6 +284,27 @@ final class LocalEngine: ObservableObject {
         var body: [String: Any] = ["actions": actions, "hold": hold]
         if let at { body["at"] = at }
         Task { _ = try? await post("/live/gesture", body, timeout: 3) }
+    }
+
+    /// A small listening reaction (the owner's own nod once they've recorded some listening material).
+    func liveReact(_ kind: String = "ack") { Task { _ = try? await post("/live/react", ["kind": kind], timeout: 3) } }
+
+    /// Loads a freshly built motion library into the running live avatar.
+    func liveLibrary(_ path: String) async -> [String: Any] { (try? await post("/live/library", ["path": path], timeout: 30)) ?? [:] }
+
+    // MARK: training
+
+    /// Queues a recording for processing into motion data; returns the job id.
+    func trainProcess(id: String, video: URL, out: URL, kind: String, segments: [[String: Any]]) async throws -> String {
+        let r = try await post("/train/process", ["id": id, "video": video.path, "out": out.path, "kind": kind, "segments": segments], timeout: 10)
+        return r["id"] as? String ?? id
+    }
+
+    func trainStatus(id: String) async throws -> [String: Any] { try await post("/train/status", ["id": id], timeout: 5) }
+
+    /// Combines all processed sessions into the motion library (and reloads it into the live avatar).
+    func trainBuild() async throws -> [String: Any] {
+        try await post("/train/build", ["dir": Paths.training.path, "out": Paths.motionLibrary.path], timeout: 180)
     }
 
     func livePause(_ paused: Bool) { Task { _ = try? await post("/live/pause", ["paused": paused], timeout: 3) } }
