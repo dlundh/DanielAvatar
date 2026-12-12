@@ -209,6 +209,11 @@ final class AppModel: ObservableObject {
             .filter { $0.lastPathComponent.hasPrefix("face-session-") }.sorted { $0.path > $1.path }.first
     }
 
+    func updateLivePause(visible: Bool) {
+        guard avatar.isLive else { return }
+        engine.livePause(!visible && !meetingAgent.isActive)
+    }
+
     func stopNeural() {
         avatar.setLive(nil)
         Task { await engine.liveStop() }

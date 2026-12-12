@@ -39,9 +39,29 @@ def write_wav(path, samples, sample_rate):
     return len(data) / float(sample_rate)
 
 
+def _mlx_trim():
+    """Keeps MLX's GPU buffer cache small so the engine doesn't grow into swap on 16-18 GB Macs."""
+    try:
+        import mlx.core as mx
+        try:
+            mx.set_cache_limit(512 * 1024 * 1024)
+        except AttributeError:
+            mx.metal.set_cache_limit(512 * 1024 * 1024)
+        try:
+            mx.clear_cache()
+        except AttributeError:
+            mx.metal.clear_cache()
+    except Exception:
+        pass
+
+
 def load_voice(model_id):
     from mlx_audio.tts.utils import load_model
     if STATE["voice_model"] != model_id:
+        STATE["voice"] = None
+        import gc
+        gc.collect()
+        _mlx_trim()
         STATE["voice"] = load_model(model_id)
         STATE["voice_model"] = model_id
         STATE["conds_key"] = None
@@ -67,6 +87,7 @@ def voice_say(body):
         return _voice_say(body)
     finally:
         _throttle_live(False)
+        _mlx_trim()
 
 
 def _voice_model(body, kwargs):
@@ -156,6 +177,7 @@ def voice_stream(handler, body):
                     line.update(live.add_speech(_to16k(audio, sr)))
                 emit(line)
             emit({"done": True, "elapsed": round(time.time() - started, 3)})
+            _mlx_trim()
         except Exception as exc:
             traceback.print_exc()
             emit({"error": f"{type(exc).__name__}: {exc}"})
@@ -280,7 +302,27 @@ def live_speak(body):
     return av.add_speech(_read_wav16k(body["wav"]))
 
 
-EMBED = {"model": None, "tok": None, "dev": None, "lock": threading.Lock()}
+EMBED = {"model": None, "tok": None, "dev": None, "lock": threading.Lock(), "last": 0.0}
+
+
+def _embed_reaper():
+    """Frees the search model a minute after its last use (it's only needed while indexing or searching)."""
+    while True:
+        time.sleep(20)
+        with EMBED["lock"]:
+            if EMBED["model"] is not None and time.time() - EMBED["last"] > 60:
+                EMBED["model"] = EMBED["tok"] = None
+                import gc
+                gc.collect()
+                try:
+                    import torch
+                    if torch.backends.mps.is_available():
+                        torch.mps.empty_cache()
+                except Exception:
+                    pass
+
+
+threading.Thread(target=_embed_reaper, daemon=True).start()
 
 
 def embed(body):
@@ -297,6 +339,7 @@ def embed(body):
             m = AutoModel.from_pretrained(name).to(dev).eval()
             EMBED["model"] = m.half() if dev == "mps" else m
             EMBED["dev"] = dev
+        EMBED["last"] = time.time()
         tok, m, dev = EMBED["tok"], EMBED["model"], EMBED["dev"]
         texts = [t[:1200] for t in body.get("texts", [])]
         vecs = []
@@ -373,6 +416,13 @@ def live_cancel(_body):
     return {"ok": True}
 
 
+def live_pause(body):
+    av = LIVE["avatar"]
+    if av is not None:
+        av.paused = bool(body.get("paused", True))
+    return {"ok": True}
+
+
 def live_status(_body=None):
     av = LIVE["avatar"]
     return av.info_dict() if av is not None and av.running else {"running": False}
@@ -391,6 +441,7 @@ ROUTES = {
     "/live/speak": live_speak,
     "/live/cancel": live_cancel,
     "/live/gesture": live_gesture,
+    "/live/pause": live_pause,
     "/pose/measure": pose_measure,
     "/embed": embed,
     "/live/status": live_status,
@@ -449,6 +500,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    _mlx_trim()
     port = int(os.environ.get("DA_ENGINE_PORT", "47811"))
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     sys.stderr.write(f"[engine] listening on 127.0.0.1:{port}\n")

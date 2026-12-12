@@ -248,6 +248,8 @@ final class LocalEngine: ObservableObject {
         Task { _ = try? await post("/live/gesture", body, timeout: 3) }
     }
 
+    func livePause(_ paused: Bool) { Task { _ = try? await post("/live/pause", ["paused": paused], timeout: 3) } }
+
     func liveCancel() { Task { _ = try? await post("/live/cancel", [:], timeout: 3) } }
 
     func liveStop() async {

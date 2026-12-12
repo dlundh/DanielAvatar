@@ -87,6 +87,7 @@ class LiveAvatar:
         self.lock = threading.Lock()
         self.running = False
         self.throttle = False   # set while the voice model is generating, to give it the GPU
+        self.paused = False     # nobody is watching (app hidden, no meeting): render nothing
 
         av, kw = self.av, self.kw
         rng = np.random.default_rng(int(time.time()) % 100000)
@@ -314,6 +315,9 @@ class LiveAvatar:
         f_s0 = self.info["f_s_lst"][0]
         while self.running:
             try:
+                if self.paused:
+                    time.sleep(0.1)
+                    continue
                 p = max(0, self.playhead())
                 # motion must stay ahead of what we render, plus the frames that may still be smoothed
                 while self.n_motion < max(p, self.last_rendered) + RENDER_LEAD + FINAL_LAG + batch:
@@ -335,8 +339,11 @@ class LiveAvatar:
                 self.stats["ms_per_frame"] = round(0.8 * self.stats["ms_per_frame"] + 0.2 * dt, 1) if self.stats["rendered"] else round(dt, 1)
                 self.stats["rendered"] += len(ids)
                 self.last_rendered = ids[-1]
-                if self.throttle:
-                    time.sleep(0.12)   # render about half as many frames; the app blends between them
+                # Idle (no speech near the playhead): render about half the frames. Idle motion is slow, so the
+                # app's blending keeps it smooth and the Mac stays cooler. While speaking, the face gets priority.
+                speaking_soon = self.speech_end_sample > (p - FPS) * HOP25
+                if not speaking_soon:
+                    time.sleep(0.16)
                 for k, img in zip(ids, imgs):
                     try:
                         self.out_q.put_nowait((k, img))

@@ -24,6 +24,11 @@ struct DanielAvatarApp: App {
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
                     Task { await app.knowledge.refreshMCP() }
                 }
+                // Nobody watching and no meeting: pause the live face to save memory, power and heat.
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in app.updateLivePause(visible: false) }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in app.updateLivePause(visible: true) }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in app.updateLivePause(visible: false) }
+                .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in app.updateLivePause(visible: true) }
                 // danielavatar://talk?text=Hello — send a message from Shortcuts, scripts or tests.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])   // reuse this window for danielavatar:// links
                 .onOpenURL { url in
