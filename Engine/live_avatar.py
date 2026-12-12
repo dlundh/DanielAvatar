@@ -49,6 +49,7 @@ class LiveAvatar:
         self.jpeg_quality = jpeg_quality
         self.lock = threading.Lock()
         self.running = False
+        self.throttle = False   # set while the voice model is generating, to give it the GPU
 
         av, kw = self.av, self.kw
         rng = np.random.default_rng(int(time.time()) % 100000)
@@ -221,6 +222,8 @@ class LiveAvatar:
                 self.stats["ms_per_frame"] = round(0.8 * self.stats["ms_per_frame"] + 0.2 * dt, 1) if self.stats["rendered"] else round(dt, 1)
                 self.stats["rendered"] += len(ids)
                 self.last_rendered = ids[-1]
+                if self.throttle:
+                    time.sleep(0.12)   # render about half as many frames; the app blends between them
                 for k, img in zip(ids, imgs):
                     try:
                         self.out_q.put_nowait((k, img))

@@ -211,8 +211,8 @@ struct AvatarVoiceView: View {
     private var engineSubtitle: String {
         switch engine.state {
         case .running: return "Free and fully on this Mac. It starts with DanielAvatar and stops when you quit."
-        case .notInstalled: return "Optional, free and fully on this Mac: voice cloning (mlx-audio, Chatterbox) and the neural talking head (ampixa-talkinghead). Downloads about 2–3 GB once."
-        default: return "Voice cloning (mlx-audio, Chatterbox) and the neural talking head (ampixa-talkinghead), on this Mac."
+        case .notInstalled: return "Optional, free and fully on this Mac: voice cloning (mlx-audio, Chatterbox Turbo) and the neural talking head (ampixa-talkinghead). Downloads about 2–3 GB once."
+        default: return "Voice cloning (mlx-audio, Chatterbox Turbo) and the neural talking head (ampixa-talkinghead), on this Mac."
         }
     }
 }

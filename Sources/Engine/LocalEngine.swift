@@ -126,6 +126,12 @@ final class LocalEngine: ObservableObject {
         return URL(fileURLWithPath: path)
     }
 
+    /// Loads the cloned-voice model ahead of time (the first load takes several seconds).
+    func warmVoice(model: String, reference: String, referenceText: String) async {
+        _ = try? await post("/voice/warm", ["model": model, "ref_audio": reference, "ref_text": referenceText], timeout: 180)
+        Diagnostics.log("Voice model warmed")
+    }
+
     func loadAvatar(photo: String) async throws {
         avatarLoaded = false
         _ = try await post("/avatar/load", ["photo": photo], timeout: 180)

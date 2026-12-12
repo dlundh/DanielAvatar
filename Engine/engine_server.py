@@ -44,17 +44,48 @@ def load_voice(model_id):
     if STATE["voice_model"] != model_id:
         STATE["voice"] = load_model(model_id)
         STATE["voice_model"] = model_id
+        STATE["conds_key"] = None
     return STATE["voice"]
 
 
+def _throttle_live(on):
+    av = LIVE.get("avatar") if "LIVE" in globals() else None
+    if av is not None:
+        av.throttle = on
+
+
+def voice_warm(body):
+    """Loads the voice model and runs one tiny generation so the first real sentence isn't slow."""
+    t = time.time()
+    voice_say({**body, "text": body.get("text") or "Okay.", "out": "/tmp/da_warm.wav"})
+    return {"ok": True, "elapsed": time.time() - t}
+
+
 def voice_say(body):
+    _throttle_live(True)
+    try:
+        return _voice_say(body)
+    finally:
+        _throttle_live(False)
+
+
+def _voice_say(body):
     import numpy as np
-    model = load_voice(body.get("model") or "mlx-community/chatterbox-fp16")
+    model_id = body.get("model") or "mlx-community/chatterbox-turbo-8bit"
+    model = load_voice(model_id)
     kwargs = {"text": body["text"]}
-    if body.get("ref_audio"):
-        kwargs["ref_audio"] = body["ref_audio"]
-    if body.get("ref_text"):
-        kwargs["ref_text"] = body["ref_text"]
+    ref = body.get("ref_audio")
+    if ref and hasattr(model, "prepare_conditionals"):
+        # Analyze the voice sample once and reuse it for every sentence (saves ~1.3 s per sentence).
+        key = (model_id, ref, os.path.getmtime(ref) if os.path.exists(ref) else 0)
+        if STATE.get("conds_key") != key:
+            model.prepare_conditionals(ref)
+            STATE["conds_key"] = key
+    else:
+        if ref:
+            kwargs["ref_audio"] = ref
+        if body.get("ref_text"):
+            kwargs["ref_text"] = body["ref_text"]
     if body.get("speed"):
         kwargs["speed"] = float(body["speed"])
     started = time.time()
@@ -193,6 +224,7 @@ ROUTES = {
     "/live/stop": live_stop,
     "/health": health,
     "/voice/say": voice_say,
+    "/voice/warm": voice_warm,
     "/avatar/load": avatar_load,
     "/avatar/render": avatar_render,
 }

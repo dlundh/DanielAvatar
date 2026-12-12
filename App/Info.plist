@@ -14,6 +14,13 @@
     <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key><string>com.dlundh.DanielAvatar</string>
+            <key>CFBundleURLSchemes</key><array><string>danielavatar</string></array>
+        </dict>
+    </array>
     <key>NSMicrophoneUsageDescription</key><string>DanielAvatar listens to you when you talk to it, and records the voice sample you choose to clone.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>DanielAvatar transcribes what you and meeting participants say, on this Mac.</string>
     <key>NSCameraUsageDescription</key><string>DanielAvatar records your Face Lab session to build your avatar, and can pass your real camera into a meeting when you take over.</string>

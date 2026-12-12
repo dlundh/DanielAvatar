@@ -33,6 +33,8 @@ final class AppModel: ObservableObject {
 
     init() {
         settings = AppSettings.load()
+        // Chatterbox Turbo is 2-3x faster than the original model at the same quality.
+        if settings.cloneModel == "mlx-community/chatterbox-fp16" { settings.cloneModel = "mlx-community/chatterbox-turbo-8bit" }
         voice.engine = engine
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
         if let data = try? Data(contentsOf: autoJoinFile), let saved = try? JSONDecoder().decode(AutoJoinState.self, from: data) {
@@ -54,6 +56,9 @@ final class AppModel: ObservableObject {
         await knowledge.refreshMCP()
         if engine.isInstalled {
             await engine.start()
+            if settings.voiceEngine == .cloned, let p = settings.voiceProfile {
+                await engine.warmVoice(model: settings.cloneModel, reference: p.referenceFile, referenceText: p.referenceText)
+            }
             if settings.renderer == .neural { await prepareNeural() }
         }
         talk.prewarm()

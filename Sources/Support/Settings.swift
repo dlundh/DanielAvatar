@@ -22,7 +22,7 @@ struct AppSettings: Codable, Equatable {
     var voiceEngine: VoiceEngine = .system
     var systemVoiceID = ""
     var speechRate: Double = 0.5            // AVSpeechUtterance rate (0...1)
-    var cloneModel = "mlx-community/chatterbox-fp16"
+    var cloneModel = "mlx-community/chatterbox-turbo-8bit"
     var cloneSpeed: Double = 1.0
     var voiceProfile: VoiceProfile?
 

@@ -104,3 +104,10 @@ enum Diagnostics {
         else { try? line.write(to: url, atomically: true, encoding: .utf8) }
     }
 }
+
+/// Timestamps for one conversational turn, written to diagnostics.log ("[turn] +1.23s what").
+enum TurnClock {
+    nonisolated(unsafe) static var start = Date()
+    static func begin(_ what: String) { start = Date(); Diagnostics.log("[turn] +0.00s \(what)") }
+    static func mark(_ what: String) { Diagnostics.log(String(format: "[turn] +%.2fs ", Date().timeIntervalSince(start)) + what) }
+}

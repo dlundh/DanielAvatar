@@ -51,6 +51,14 @@ final class SpeechPipeline: ObservableObject {
 
     /// Pre-synthesizes the short fillers in the current voice so they can play instantly.
     func warmFillers() {
+        Task { @MainActor in
+            // Let startup and the first exchange go first; fillers are a nicety, real speech isn't.
+            try? await Task.sleep(for: .seconds(25))
+            self.warmFillersNow()
+        }
+    }
+
+    private func warmFillersNow() {
         let s = settings()
         let signature = "\(s.voiceEngine)|\(s.systemVoiceID)|\(s.speechRate)|\(s.voiceProfile?.referenceFile ?? "")|\(s.cloneSpeed)"
         guard signature != fillerSignature else { return }
@@ -58,6 +66,7 @@ final class SpeechPipeline: ObservableObject {
         fillerCache = [:]
         Task { @MainActor in
             for f in Self.fillers {
+                while self.isSpeaking || !self.pending.isEmpty { try? await Task.sleep(for: .seconds(2)) }
                 guard let audio = await self.voice.synthesize(f, settings: s), signature == self.fillerSignature else { return }
                 self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
             }
@@ -82,7 +91,9 @@ final class SpeechPipeline: ObservableObject {
         let s = settings()
         queued.append(text)
         let job = Task<Prepared?, Never> { @MainActor in
+            TurnClock.mark("voice: start \(text.prefix(30))")
             guard let audio = await self.voice.synthesize(text, settings: s), gen == self.generation else { return nil }
+            TurnClock.mark(String(format: "voice: done (%.1fs of audio)", Double(audio.frameLength) / audio.format.sampleRate))
             return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
         }
         pending.append(job)
@@ -137,6 +148,7 @@ final class SpeechPipeline: ObservableObject {
                     try? FileManager.default.removeItem(at: wav)
                     guard gen == self.generation else { return }
                     if let start {
+                        TurnClock.mark(String(format: "face: speech starts in %.2fs", start - Date().timeIntervalSince1970))
                         self.primary.schedule(item.audio, atWallTime: start)
                         if self.monitorEnabled { self.monitor.schedule(item.audio, atWallTime: start) }
                         liveEnd = max(liveEnd, start + Double(item.audio.frameLength) / item.audio.format.sampleRate)
@@ -144,6 +156,7 @@ final class SpeechPipeline: ObservableObject {
                         continue
                     }
                 }
+                TurnClock.mark("speaking (no live face)")
                 let latency = self.primary.outputLatency
                 self.avatar.begin(envelope: item.envelope, frames: item.frames, clipFPS: item.fps, delay: latency)
                 if self.monitorEnabled { self.monitor.enqueue(item.audio) }

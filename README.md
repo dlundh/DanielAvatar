@@ -30,7 +30,7 @@ It's built to cost nothing beyond what you already pay for. The thinking runs th
 
 - **Brain:** the app runs `claude -p --input-format stream-json --output-format stream-json` as a long-lived session, so usage counts against your Claude plan. It never touches your credentials. It allows read-only tools only (Read/Grep/Glob, web search and your MCP connectors); editing files and shell commands are blocked.
 - **Fast brain:** Apple's on-device Foundation Model makes the split-second calls in meetings (whether to speak, and a short "Good question, let me check" acknowledgement) while Claude works on the real answer.
-- **Voice:** [mlx-audio](https://github.com/Blaizzy/mlx-audio), using the MIT-licensed Chatterbox model, clones your voice from the Voice Lab clip. Apple Personal Voice and the system voices are fallbacks.
+- **Voice:** [mlx-audio](https://github.com/Blaizzy/mlx-audio), using the MIT-licensed Chatterbox Turbo model, clones your voice from the Voice Lab clip. Apple Personal Voice and the system voices are fallbacks.
 - **Face:** the built-in renderer animates your still (jaw, mouth, blinks, head sway) with Vision and Core Image, with no download. The optional neural renderer is [ampixa-talkinghead](https://github.com/Ampixa/talkinghead), Apache-2.0, distilled from Ditto and LivePortrait, which runs in real time with Core ML on Apple silicon. It animates your Face Lab video clip.
 - **Camera:** a CoreMediaIO **camera system extension** ("DanielAvatar Camera") with a sink stream the app writes frames into.
 - **Microphone:** [BlackHole 2ch](https://github.com/ExistentialAudio/BlackHole), free. During a call the app sets it as the system default input and switches it back when the call ends.

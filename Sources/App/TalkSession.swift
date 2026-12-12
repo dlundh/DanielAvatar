@@ -117,6 +117,7 @@ final class TalkSession: ObservableObject {
         turn += 1
         let myTurn = turn
         avatarWords = []
+        TurnClock.begin("you: \(text.prefix(60))")
         messages.append(ChatMessage(role: .user, text: text))
         messages.append(ChatMessage(role: .avatar, text: ""))
         let index = messages.count - 1
@@ -141,8 +142,10 @@ final class TalkSession: ObservableObject {
                 let context = self.app.knowledge.context(for: text)
                 let prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
                 var splitter = SentenceSplitter()
+                var first = true
                 for try await piece in session.ask(prompt) {
                     guard !Task.isCancelled, myTurn == self.turn else { break }
+                    if first { TurnClock.mark("Claude: first words"); first = false }
                     self.thinking = false
                     self.messages[index].text += piece
                     if self.speakReplies {
@@ -150,6 +153,7 @@ final class TalkSession: ObservableObject {
                             self.spokeThisTurn = true
                             self.filler?.cancel()
                             self.remember(s)
+                            TurnClock.mark("sentence ready: \(s.prefix(40))")
                             self.app.pipeline.say(s)
                         }
                     }

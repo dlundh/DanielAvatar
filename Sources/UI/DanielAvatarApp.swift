@@ -20,6 +20,12 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
+                // danielavatar://talk?text=Hello — send a message from Shortcuts, scripts or tests.
+                .onOpenURL { url in
+                    guard url.host == "talk", let text = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                        .queryItems?.first(where: { $0.name == "text" })?.value else { return }
+                    app.talk.send(text)
+                }
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.engine.stop() }
         }
         .windowToolbarStyle(.unified)
