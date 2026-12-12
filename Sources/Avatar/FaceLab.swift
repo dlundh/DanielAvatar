@@ -69,10 +69,24 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     }
 
     func record(completion: @escaping (URL?) -> Void) async {
-        guard await AVCaptureDevice.requestAccess(for: .video), prepareCamera() else { status = "Camera access is needed."; return }
-        try? await Task.sleep(for: .milliseconds(800))
+        report = nil
+        guard await AVCaptureDevice.requestAccess(for: .video) else {
+            fail("Camera access is off. Allow DanielAvatar in System Settings › Privacy & Security › Camera.")
+            return
+        }
+        guard prepareCamera() else { return }
+        status = "Starting the camera…"
+        // Recording only works once the capture session is actually running.
+        for _ in 0..<50 where !session.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
+        guard session.isRunning, movieOutput.connection(with: .video)?.isActive == true else {
+            fail("The camera didn't start. Close other apps using it (Teams, Zoom, FaceTime) and try again.")
+            stopCamera()
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(600))   // let exposure settle
         let url = Paths.avatar.appendingPathComponent("face-session-\(Int(Date().timeIntervalSince1970)).mov")
         finished = completion
+        log("Recording to \(url.path)")
         movieOutput.startRecording(to: url, recordingDelegate: self)
         isRecording = true
         startedAt = Date()
@@ -98,10 +112,32 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     nonisolated func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {
         Task { @MainActor in
             self.stopCamera()
+            self.timer?.invalidate()
+            self.isRecording = false
             let ok = error == nil || (error as NSError?)?.userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool == true
-            self.finished?(ok ? url : nil)
+            let exists = FileManager.default.fileExists(atPath: url.path)
+            self.log("Finished: ok=\(ok) exists=\(exists) error=\(error.map { String(describing: $0) } ?? "none")")
+            if ok && exists {
+                self.status = "Recorded. Analyzing…"
+                self.finished?(url)
+            } else {
+                self.fail("Recording failed: \(error?.localizedDescription ?? "no video was saved").")
+                self.finished?(nil)
+            }
             self.finished = nil
         }
+    }
+
+    private func fail(_ message: String) {
+        status = message
+        log("ERROR: \(message)")
+    }
+
+    private func log(_ message: String) {
+        let line = "\(Date()) \(message)\n"
+        let url = Paths.support.appendingPathComponent("facelab.log")
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? line.write(to: url, atomically: true, encoding: .utf8) }
     }
 
     // MARK: analysis
@@ -132,7 +168,7 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
 
         let asset = AVURLAsset(url: url)
         guard let track = try? await asset.loadTracks(withMediaType: .video).first,
-              let reader = try? AVAssetReader(asset: asset) else { status = "Couldn't read the recording."; return nil }
+              let reader = try? AVAssetReader(asset: asset) else { fail("Couldn't read the recording."); return nil }
         let total = (try? await asset.load(.duration).seconds) ?? Self.duration
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
         reader.add(output)
@@ -155,7 +191,8 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
             }
             progress = min(1, t / max(total, 1))
         }
-        guard let bestImage, !scores.isEmpty else { status = "No face found. Try better light and sit facing the camera."; return nil }
+        log("Analyzed \(scores.count) frames, faces in \(scores.filter(\.face).count), best score \(bestScore)")
+        guard let bestImage, !scores.isEmpty, bestScore > 0 else { fail("No face found. Try better light and sit facing the camera."); return nil }
 
         // Best still → portrait.
         let stillURL = Paths.avatar.appendingPathComponent("portrait-best.jpg")
@@ -200,7 +237,8 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
                            lighting: bright < 0.32 ? "dim" : bright > 0.72 ? "bright" : "good",
                            sharpness: sharp < 0.35 ? "soft" : sharp < 0.6 ? "fair" : "sharp", tips: tips)
         report = r
-        status = "Done."
+        log("Best still \(stillURL.path), clip \(clipPath ?? "none")")
+        status = "Done. Your avatar now uses this session."
         return r
     }
 

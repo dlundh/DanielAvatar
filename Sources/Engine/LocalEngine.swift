@@ -11,6 +11,8 @@ final class LocalEngine: ObservableObject {
     @Published var installLog = ""
     @Published private(set) var installing = false
     @Published private(set) var lastInstallResult: String?
+    /// True once a face has been loaded into the neural model in this engine run.
+    @Published private(set) var avatarLoaded = false
 
     private var process: Process?
     private let port = 47811
@@ -89,6 +91,7 @@ final class LocalEngine: ObservableObject {
     }
 
     func stop() {
+        avatarLoaded = false
         let p = process
         process = nil
         p?.terminate()
@@ -124,7 +127,9 @@ final class LocalEngine: ObservableObject {
     }
 
     func loadAvatar(photo: String) async throws {
+        avatarLoaded = false
         _ = try await post("/avatar/load", ["photo": photo], timeout: 180)
+        avatarLoaded = true
     }
 
     /// Renders a lip-synced clip of the portrait speaking `wav`.

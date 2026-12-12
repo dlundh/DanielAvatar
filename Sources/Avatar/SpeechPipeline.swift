@@ -53,7 +53,7 @@ final class SpeechPipeline: ObservableObject {
             guard let audio = await self.voice.synthesize(text, settings: s), gen == self.generation else { return nil }
             var frames: [CIImage]?
             var fps = 25.0
-            if s.renderer == .neural, self.engine.avatarAvailable {
+            if s.renderer == .neural, self.engine.avatarLoaded {
                 let wav = Paths.temporaryFile("wav")
                 if (try? PCM.writeWAV(audio, to: wav, sampleRate: 16_000)) != nil,
                    let clip = try? await self.engine.render(wav: wav),
