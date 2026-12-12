@@ -480,6 +480,8 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
                 }
                 self.save(cur)
                 self.reload()
+                // Put each recording to use as soon as it's ready, rather than after the whole queue.
+                if cur.state == "done" { await self.rebuild(); changed = false }
             }
             if changed || self.library == nil { await self.rebuild() }
         }
@@ -580,6 +582,14 @@ final class TrainingStudio: NSObject, ObservableObject, AVCaptureFileOutputRecor
     // MARK: guidance
 
     struct Suggestion: Identifiable { let id = UUID(); let kind: Kind; let why: String }
+
+    /// True once a processed recording is part of the motion library the avatar is playing from.
+    func inUse(_ s: Session) -> Bool {
+        guard s.state == "done", !s.excluded else { return false }
+        if !s.isVideo { return s.usedForVoice }
+        guard let built = library?.built else { return false }
+        return built >= s.created
+    }
 
     /// What to record next to improve the avatar the most.
     func suggestions(hasVoiceProfile: Bool) -> [Suggestion] {

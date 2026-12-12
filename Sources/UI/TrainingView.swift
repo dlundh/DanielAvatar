@@ -174,7 +174,8 @@ private struct SessionRow: View {
                 HStack {
                     Text(s.title).font(.headline).strikethrough(s.excluded)
                     Text(s.created.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
-                    if s.usedForVoice { Label("voice", systemImage: "waveform").font(.caption).foregroundStyle(.green) }
+                    if studio.inUse(s) && s.isVideo { Label("In use by your avatar", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green) }
+                    if s.usedForVoice { Label("Used for your voice", systemImage: "waveform").font(.caption).foregroundStyle(.green) }
                 }
                 Text(details).font(.caption).foregroundStyle(s.state == "failed" ? Color.orange : Color.secondary)
             }
@@ -198,7 +199,7 @@ private struct SessionRow: View {
         let s = session
         switch s.state {
         case "queued": return "Waiting to be processed"
-        case "processing": return "Learning from it…"
+        case "processing": return "Learning from it… (takes about 2–3× the recording's length while the avatar is running)"
         case "failed": return "Couldn't use it: \(s.error ?? "unknown error")"
         default:
             var parts: [String] = []
