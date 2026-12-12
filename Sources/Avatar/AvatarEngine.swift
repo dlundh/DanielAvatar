@@ -33,6 +33,11 @@ final class AvatarEngine: @unchecked Sendable {
     private var passthroughFrame: CIImage?
     private var mode: Mode = .avatar
     private let t0 = CACurrentMediaTime()
+    private var hasPortrait = false
+    private var initials = "D"
+    private var placeholderBackground: CIImage?
+    private var placeholderDisc: CIImage?
+    private var level: CGFloat = 0
 
     /// Called on the render queue with each finished frame.
     var frameSinks: [(CVPixelBuffer) -> Void] = []
@@ -57,8 +62,18 @@ final class AvatarEngine: @unchecked Sendable {
         backgroundStyle = background
         cachedBackground = nil
         idleFrames = nil
-        guard let image else { puppet.load(Self.placeholderPortrait()); return false }
+        hasPortrait = image != nil
+        guard let image else { return false }
         return puppet.load(image)
+    }
+
+    /// Initials shown on the placeholder until a face is set up.
+    func setInitials(from name: String) {
+        let letters = name.split(separator: " ").prefix(2).compactMap(\.first).map { String($0).uppercased() }.joined()
+        lock.lock()
+        initials = letters.isEmpty ? "?" : letters
+        placeholderDisc = nil
+        lock.unlock()
     }
 
     func setIdleClip(_ frames: [CIImage]?, fps: Double) {
@@ -107,6 +122,7 @@ final class AvatarEngine: @unchecked Sendable {
         let idle = idleFrames, idleRate = idleFPS
         let currentMode = mode, pass = passthroughFrame
         let badgeImage = badge
+        let portraitSet = hasPortrait
         lock.unlock()
 
         var subject: CIImage?
@@ -131,10 +147,20 @@ final class AvatarEngine: @unchecked Sendable {
             if subject == nil, !speaking, let idle, !idle.isEmpty {
                 subject = idle[Int(t * idleRate) % idle.count]
             }
+            if subject == nil, !portraitSet {
+                renderCanvas(placeholderCanvas(t: t, mouth: mouth, speaking: speaking), badge: badgeImage)
+                return
+            }
             if subject == nil { subject = puppet.frame(at: t, mouth: mouth, speaking: speaking) }
         }
-        guard let subject, let pool else { return }
-        let canvas = compose(subject, badge: badgeImage, fill: currentMode == .passthrough)
+        guard let subject else { return }
+        renderCanvas(compose(subject, badge: nil, fill: currentMode == .passthrough), badge: badgeImage)
+    }
+
+    private func renderCanvas(_ image: CIImage, badge: CIImage?) {
+        guard let pool else { return }
+        var canvas = image
+        if let badge { canvas = badge.transformed(by: CGAffineTransform(translationX: 24, y: 24)).composited(over: canvas) }
 
         var pb: CVPixelBuffer?
         CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pb)
@@ -195,6 +221,117 @@ final class AvatarEngine: @unchecked Sendable {
         return out
     }
 
+    // MARK: placeholder
+
+    /// Full-frame placeholder: soft lit backdrop, gradient badge with initials, and a halo that breathes
+    /// when idle and ripples with the voice when speaking.
+    private func placeholderCanvas(t: Double, mouth: Float, speaking: Bool) -> CIImage {
+        let W = CGFloat(AvatarShared.width), H = CGFloat(AvatarShared.height)
+        let center = CGPoint(x: W / 2, y: H / 2)
+        let radius: CGFloat = 150
+        if placeholderBackground == nil { placeholderBackground = Self.placeholderBackdrop(size: CGSize(width: W, height: H), center: center) }
+        lock.lock()
+        if placeholderDisc == nil { placeholderDisc = Self.placeholderDisc(initials: initials, radius: radius) }
+        let disc = placeholderDisc
+        lock.unlock()
+
+        // Smooth the voice level so the halo glides rather than flickers.
+        let target = speaking ? CGFloat(mouth) : 0
+        level += (target - level) * (target > level ? 0.45 : 0.15)
+        let breathe = CGFloat(0.5 + 0.5 * sin(t * 1.25))
+
+        var out = placeholderBackground!
+        let halo = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: center.x, y: center.y),
+            "inputRadius0": radius * 0.9,
+            "inputRadius1": radius + 55 + 10 * breathe + 70 * level,
+            "inputColor0": CIColor(red: 0.30, green: 0.85, blue: 0.82, alpha: 0.20 + 0.06 * breathe + 0.35 * level),
+            "inputColor1": CIColor(red: 0.30, green: 0.85, blue: 0.82, alpha: 0),
+        ])!.outputImage!
+        out = halo.composited(over: out)
+
+        if speaking || level > 0.02 {
+            for k in 0..<3 {
+                let phase = CGFloat((t * 0.7 + Double(k) / 3).truncatingRemainder(dividingBy: 1))
+                let r = radius + 12 + phase * 190
+                let a = (1 - phase) * (0.12 + 0.45 * min(1, level * 1.6))
+                out = Self.ring(center: center, radius: r, width: 3 + 3 * (1 - phase), alpha: a).composited(over: out)
+            }
+        }
+        if let disc {
+            let scale = 1 + 0.012 * breathe + 0.05 * level
+            let tf = CGAffineTransform(translationX: center.x, y: center.y).scaledBy(x: scale, y: scale)
+                .translatedBy(x: -disc.extent.width / 2, y: -disc.extent.height / 2)
+            out = disc.transformed(by: tf).composited(over: out)
+        }
+        return out.cropped(to: CGRect(x: 0, y: 0, width: W, height: H))
+    }
+
+    private static func ring(center: CGPoint, radius: CGFloat, width: CGFloat, alpha: CGFloat) -> CIImage {
+        let color = CIColor(red: 0.45, green: 0.92, blue: 0.88, alpha: alpha)
+        let clear = CIColor(red: 0.45, green: 0.92, blue: 0.88, alpha: 0)
+        let inner = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: center.x, y: center.y), "inputRadius0": radius - width, "inputRadius1": radius,
+            "inputColor0": clear, "inputColor1": color,
+        ])!.outputImage!
+        let outerMask = CIFilter(name: "CIRadialGradient", parameters: [
+            "inputCenter": CIVector(x: center.x, y: center.y), "inputRadius0": radius, "inputRadius1": radius + width,
+            "inputColor0": CIColor.white, "inputColor1": CIColor.black,
+        ])!.outputImage!
+        return inner.applyingFilter("CIBlendWithMask", parameters: [
+            kCIInputBackgroundImageKey: CIImage.clear, kCIInputMaskImageKey: outerMask,
+        ])
+    }
+
+    private static func placeholderBackdrop(size: CGSize, center: CGPoint) -> CIImage {
+        let image = NSImage(size: size, flipped: false) { r in
+            NSGradient(colors: [NSColor(calibratedRed: 0.10, green: 0.12, blue: 0.17, alpha: 1),
+                                NSColor(calibratedRed: 0.035, green: 0.045, blue: 0.07, alpha: 1)])!.draw(in: r, angle: -90)
+            // Soft key light behind the badge.
+            NSGradient(colors: [NSColor(calibratedRed: 0.16, green: 0.32, blue: 0.40, alpha: 0.55),
+                                NSColor(calibratedRed: 0.16, green: 0.32, blue: 0.40, alpha: 0)])!
+                .draw(fromCenter: center, radius: 0, toCenter: center, radius: 470, options: [])
+            // Floor line, like a desk edge, to ground the composition.
+            NSGradient(colors: [NSColor(calibratedWhite: 1, alpha: 0), NSColor(calibratedWhite: 1, alpha: 0.05), NSColor(calibratedWhite: 1, alpha: 0)])!
+                .draw(in: NSRect(x: 0, y: 118, width: r.width, height: 1.5), angle: 0)
+            // Vignette.
+            NSGradient(colors: [NSColor(calibratedWhite: 0, alpha: 0), NSColor(calibratedWhite: 0, alpha: 0.45)])!
+                .draw(fromCenter: center, radius: 380, toCenter: center, radius: 820, options: [])
+            return true
+        }
+        return CIImage(cgImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+    }
+
+    private static func placeholderDisc(initials: String, radius: CGFloat) -> CIImage {
+        let side = radius * 2
+        let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { r in
+            let circle = NSBezierPath(ovalIn: r.insetBy(dx: 1, dy: 1))
+            NSGradient(colors: [NSColor(calibratedRed: 0.22, green: 0.70, blue: 0.72, alpha: 1),
+                                NSColor(calibratedRed: 0.20, green: 0.30, blue: 0.62, alpha: 1)])!.draw(in: circle, angle: -50)
+            // Glossy top highlight.
+            NSGraphicsContext.current?.saveGraphicsState()
+            circle.addClip()
+            NSGradient(colors: [NSColor(calibratedWhite: 1, alpha: 0.22), NSColor(calibratedWhite: 1, alpha: 0)])!
+                .draw(in: NSRect(x: 0, y: r.height * 0.45, width: r.width, height: r.height * 0.55), angle: -90)
+            NSGraphicsContext.current?.restoreGraphicsState()
+            NSColor(calibratedWhite: 1, alpha: 0.18).setStroke()
+            circle.lineWidth = 2
+            circle.stroke()
+
+            let base = NSFont.systemFont(ofSize: initials.count > 1 ? 104 : 128, weight: .semibold)
+            let font = base.fontDescriptor.withDesign(.rounded).flatMap { NSFont(descriptor: $0, size: base.pointSize) } ?? base
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor(calibratedWhite: 0, alpha: 0.25)
+            shadow.shadowBlurRadius = 8
+            shadow.shadowOffset = NSSize(width: 0, height: -2)
+            let text = NSAttributedString(string: initials, attributes: [.font: font, .foregroundColor: NSColor(calibratedWhite: 1, alpha: 0.96), .shadow: shadow])
+            let ts = text.size()
+            text.draw(at: NSPoint(x: (r.width - ts.width) / 2, y: (r.height - ts.height) / 2 + 2))
+            return true
+        }
+        return CIImage(cgImage: image.cgImage(forProposedRect: nil, context: nil, hints: nil)!)
+    }
+
     // MARK: images
 
     static func badgeImage(_ text: String) -> CIImage? {
@@ -217,19 +354,6 @@ final class AvatarEngine: @unchecked Sendable {
         return CIImage(cgImage: cg)
     }
 
-    /// Shown until the user picks a photo.
-    static func placeholderPortrait() -> CGImage {
-        let size = NSSize(width: 720, height: 720)
-        let image = NSImage(size: size, flipped: false) { r in
-            NSColor(calibratedRed: 0.14, green: 0.17, blue: 0.22, alpha: 1).setFill()
-            r.fill()
-            NSColor(calibratedWhite: 0.75, alpha: 1).setFill()
-            NSBezierPath(ovalIn: NSRect(x: 260, y: 330, width: 200, height: 240)).fill()
-            NSBezierPath(roundedRect: NSRect(x: 170, y: 40, width: 380, height: 260), xRadius: 140, yRadius: 140).fill()
-            return true
-        }
-        return image.cgImage(forProposedRect: nil, context: nil, hints: nil)!
-    }
 }
 
 /// Reads all frames of a rendered talking-head clip.

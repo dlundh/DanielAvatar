@@ -41,6 +41,7 @@ final class AppModel: ObservableObject {
         }
         let feeder = camera
         avatar.frameSinks.append { pb in feeder.push(pb) }
+        avatar.setInitials(from: settings.ownerName)
         loadPortrait()
         avatar.start()
         pipeline.onSpeakingChanged = { [weak self] speaking in
@@ -167,6 +168,7 @@ final class AppModel: ObservableObject {
 
     private func settingsChanged(from old: AppSettings) {
         if old.background != settings.background { loadPortrait() }
+        if old.ownerName != settings.ownerName { avatar.setInitials(from: settings.ownerName) }
         if old.renderer != settings.renderer {
             if settings.renderer == .neural { Task { await prepareNeural() } } else { avatar.setIdleClip(nil, fps: 25) }
         }
