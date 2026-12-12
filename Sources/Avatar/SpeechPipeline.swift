@@ -63,8 +63,10 @@ final class SpeechPipeline: ObservableObject {
     static let fillers = ["Hmm, good question.", "Let me look that up.", "Let me check on that.", "Sure, one second."]
     /// Said the instant a question ends, while the real answer is being written (see TalkSession).
     static let lookupOpeners = ["Let me check.", "Let me take a look.", "Sure, let me check."]
-    static let thinkingOpeners = ["Good question.", "Hmm, let me think.", "Okay, so."]
-    private static var allClips: [String] { fillers + lookupOpeners + thinkingOpeners }
+    static let thinkingOpeners = ["Good question.", "Hmm, let me think."]
+    static let questionOpeners = ["Okay, so.", "Hmm."]
+    static let requestOpeners = ["Sure.", "Sure thing."]
+    private static var allClips: [String] { fillers + lookupOpeners + thinkingOpeners + questionOpeners + requestOpeners }
     /// True when a pre-voiced clip is ready to play instantly.
     func hasClip(_ text: String) -> Bool { fillerCache[text] != nil }
     private var fillerCache: [String: Prepared] = [:]

@@ -171,7 +171,7 @@ final class TalkSession: ObservableObject {
             filler = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(3200))
                 guard !Task.isCancelled, myTurn == self.turn else { return }
-                self.playFiller("Hmm, good question.")
+                self.playFiller(Self.classify(text) == .thinking ? "Hmm, good question." : "Sure, one second.")
             }
         }
 
@@ -244,15 +244,42 @@ final class TalkSession: ObservableObject {
         playFiller("Let me look that up.")
     }
 
+
+    enum Kind { case lookup, thinking, question, request, statement }
+
+    /// What kind of message this is, so the opener fits: nobody says "Good question" to a statement.
+    static func classify(_ text: String) -> Kind {
+        let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        func starts(_ pattern: String) -> Bool { t.range(of: "^(" + pattern + ")\\b", options: .regularExpression) != nil }
+        func has(_ pattern: String) -> Bool { t.range(of: "\\b(" + pattern + ")\\b", options: .regularExpression) != nil }
+        let question = t.contains("?") || starts("what|why|how|when|where|who|whom|which|whose|can|could|would|should|do|does|did|is|are|was|were|will|have|has|any|am i|tell me|explain|any idea")
+        let request = starts("please|can you|could you|would you|will you|show|find|check|look|pull|get|give|list|summarize|summarise|open|search|tell me|read|go through|help|walk me|remind|let me know")
+        let lookup = t.range(of: #"\b(jira|ticket|sprint|story|stories|issue|bug|pr|pull request|repo|repository|github|code|commit|branch|branches|deploy|deployment|build|status|blocked|blocking|working on|deadline|meeting|calendar|email|doc|document|file|folder|note|latest|recent|how many|assigned|confluence|backlog|release)(s|es)?\b"#, options: .regularExpression) != nil
+        let opinion = starts("why|should|what do you think|do you think|what would you|which is better") || has("recommend|advice|opinion|pros and cons|trade-?off")
+        // A lookup is about the owner's own things ("my tickets", "our build", "check the PR"), not a general topic.
+        let personal = has("my|our|me|mine|we|i|i'm|i've|assigned")
+        if lookup && !opinion && (request || (question && personal)) { return .lookup }
+        if question && (opinion || starts("why|how|should|what do you think|what would|what's the best|what is the best|which is better|do you think") || has("recommend|advice|opinion|pros and cons|trade-?off")) {
+            return .thinking
+        }
+        if question { return .question }
+        if request { return .request }
+        return .statement
+    }
+
     private var lastOpener = ""
 
-    /// "Let me check." for things that need a lookup; a thinking sound for opinions and explanations.
+    /// A short opener that fits the message, or nil when none would (e.g. you're telling it something).
     private func pickOpener(for text: String) -> String? {
-        let t = text.lowercased()
-        let lookup = t.range(of: #"\b(jira|ticket|sprint|story|issue|bug|pr|pull request|repo|github|code|commit|branch|deploy|build|status|blocked|blocking|working on|deadline|meeting|calendar|email|doc|document|file|folder|notes|find|check|look up|look at|show me|how many|which|when is|where is|latest|recent)\b"#,
-                            options: .regularExpression) != nil
-        let options = (lookup ? SpeechPipeline.lookupOpeners : SpeechPipeline.thinkingOpeners).filter { $0 != lastOpener }
-        guard let pick = options.randomElement() else { return nil }
+        let options: [String]
+        switch Self.classify(text) {
+        case .lookup: options = SpeechPipeline.lookupOpeners
+        case .thinking: options = SpeechPipeline.thinkingOpeners
+        case .question: options = SpeechPipeline.questionOpeners
+        case .request: options = SpeechPipeline.requestOpeners
+        case .statement: return nil
+        }
+        guard let pick = options.filter({ $0 != lastOpener }).randomElement() ?? options.first else { return nil }
         lastOpener = pick
         return pick
     }
