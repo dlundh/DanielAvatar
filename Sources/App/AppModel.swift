@@ -46,8 +46,11 @@ final class AppModel: ObservableObject {
         let eng = engine
         let perf = performance
         knowledge.store.batchEmbed = { texts in
-            // Wait while the avatar needs the Mac's full attention (see PerformanceMonitor).
-            for _ in 0..<600 { if await MainActor.run(body: { perf.holdBackground }) { try? await Task.sleep(for: .seconds(1)) } else { break } }
+            // Indexing batches wait while the avatar needs the Mac's full attention (see PerformanceMonitor).
+            // A single text is a search for a question being answered right now: never hold that back.
+            if texts.count > 1 {
+                for _ in 0..<600 { if await MainActor.run(body: { perf.holdBackground }) { try? await Task.sleep(for: .seconds(1)) } else { break } }
+            }
             return await eng.embed(texts)
         }
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
