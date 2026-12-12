@@ -14,7 +14,27 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let ciContext = CIContext()
     private var lastFrame = Date.distantPast
 
-    static func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
+    /// Last result of a real capture test (the quick preflight check can be stale on recent macOS).
+    nonisolated(unsafe) static var verified: Bool?
+    static func hasPermission() -> Bool { verified ?? CGPreflightScreenCaptureAccess() }
+
+    /// Checks permission for real by asking ScreenCaptureKit for shareable content.
+    @discardableResult
+    static func verifyPermission() async -> Bool {
+        let preflight = CGPreflightScreenCaptureAccess()
+        var ok = false
+        var detail = ""
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            ok = !content.displays.isEmpty
+            detail = "displays=\(content.displays.count) windows=\(content.windows.count)"
+        } catch {
+            detail = "error: \(error.localizedDescription)"
+        }
+        verified = ok
+        Diagnostics.log("Screen recording check: preflight=\(preflight) screenCaptureKit=\(ok) \(detail)")
+        return ok
+    }
     static func requestPermission() { CGRequestScreenCaptureAccess() }
 
     func start(bundleIDs: [String]) async throws -> String {
@@ -73,5 +93,14 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         onError?(error.localizedDescription)
+    }
+}
+
+enum Diagnostics {
+    static func log(_ message: String) {
+        let line = "\(Date()) \(message)\n"
+        let url = Paths.support.appendingPathComponent("diagnostics.log")
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(Data(line.utf8)); try? h.close() }
+        else { try? line.write(to: url, atomically: true, encoding: .utf8) }
     }
 }

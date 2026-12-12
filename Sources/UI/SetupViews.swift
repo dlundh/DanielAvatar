@@ -21,7 +21,7 @@ struct SetupView: View {
                     }
                 }
             } header: {
-                HStack { Text("Checklist"); Spacer(); Button("Re-check") { Task { await app.checkClaude(); tick += 1 } }.buttonStyle(.borderless) }
+                HStack { Text("Checklist"); Spacer(); Button("Re-check") { Task { await app.recheck(); tick += 1 } }.buttonStyle(.borderless) }
             }
             .id(tick)
 
@@ -49,7 +49,10 @@ struct SetupView: View {
         }
         .formStyle(.grouped)
         // Re-check whenever you come back from System Settings.
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in tick += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            // Only re-test screen recording if you just went to grant it (testing can show a system prompt).
+            Task { if app.screenPermissionRequested { await app.recheck() } else { await app.checkClaude() }; tick += 1 }
+        }
     }
 
     @ViewBuilder private var modelOptions: some View {

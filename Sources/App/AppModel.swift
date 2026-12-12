@@ -48,6 +48,7 @@ final class AppModel: ObservableObject {
 
     func onLaunch() async {
         await checkClaude()
+        await MeetingCapture.verifyPermission()
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess { await calendar.refresh(icsFeeds: settings.icsFeeds) }
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()
@@ -63,6 +64,13 @@ final class AppModel: ObservableObject {
     }
 
     // MARK: Claude
+
+    /// Re-runs the checks that need a real test (used by Re-check and when returning to the app).
+    func recheck() async {
+        await checkClaude()
+        await MeetingCapture.verifyPermission()
+        objectWillChange.send()
+    }
 
     func checkClaude() async {
         guard let path = ClaudeSession.locateCLI(preferred: settings.claudePath) else {
@@ -278,7 +286,12 @@ final class AppModel: ObservableObject {
         case "speech": _ = await SpeechListener.requestPermissions()
         case "calendar": await calendar.requestAccess(); await calendar.refresh(icsFeeds: settings.icsFeeds)
         case "screen":
+            if await MeetingCapture.verifyPermission() { break }
             if screenPermissionRequested { relaunch() } else {
+                // A switch left over from an earlier build (different signature) shows as "on" but doesn't
+                // apply to this one. Clear DanielAvatar's entry so this build registers itself fresh.
+                _ = await Shell.run("/usr/bin/tccutil", ["reset", "ScreenCapture", Bundle.main.bundleIdentifier ?? "com.dlundh.DanielAvatar"])
+                Diagnostics.log("Reset Screen Recording entry for DanielAvatar; requesting again")
                 MeetingCapture.requestPermission()
                 screenPermissionRequested = true
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
