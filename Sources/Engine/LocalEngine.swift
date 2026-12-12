@@ -1,0 +1,146 @@
+import Foundation
+
+/// Starts and talks to the optional local Python engine (voice cloning + neural talking head).
+@MainActor
+final class LocalEngine: ObservableObject {
+    enum State: Equatable { case notInstalled, stopped, starting, running, failed(String) }
+
+    @Published private(set) var state: State = .stopped
+    @Published private(set) var voiceAvailable = false
+    @Published private(set) var avatarAvailable = false
+    @Published var installLog = ""
+    @Published private(set) var installing = false
+
+    private var process: Process?
+    private let port = 47811
+    private let token = UUID().uuidString
+    private var serverScript: URL? { Bundle.main.url(forResource: "engine_server", withExtension: "py", subdirectory: "Engine") }
+    private var setupScript: URL? { Bundle.main.url(forResource: "engine_setup", withExtension: "sh", subdirectory: "Engine") }
+    private var python: URL { Paths.engineVenv.appendingPathComponent("bin/python") }
+
+    var isInstalled: Bool { FileManager.default.isExecutableFile(atPath: python.path) }
+
+    init() { state = isInstalled ? .stopped : .notInstalled }
+
+    func install(components: [String] = ["voice", "avatar"]) async {
+        guard let setupScript else { installLog = "Setup script missing from the app bundle."; return }
+        installing = true
+        installLog = "Installing \(components.joined(separator: " and ")) into \(Paths.engineVenv.path)…\nThis downloads Python packages once; model weights download the first time each model is used.\n"
+        let result = await Shell.run("/bin/bash", [setupScript.path, Paths.engineVenv.path] + components)
+        installLog += result.output
+        installing = false
+        if result.status == 0 {
+            state = .stopped
+            await start()
+        } else {
+            state = .failed("Install failed (exit \(result.status))")
+        }
+    }
+
+    func start() async {
+        if case .running = state { return }
+        guard isInstalled, let serverScript else { state = .notInstalled; return }
+        state = .starting
+        let p = Process()
+        p.executableURL = python
+        p.arguments = [serverScript.path]
+        var env = ProcessInfo.processInfo.environment
+        env["PATH"] = Paths.toolPATH
+        env["DA_ENGINE_TOKEN"] = token
+        env["DA_ENGINE_PORT"] = String(port)
+        env["PYTHONUNBUFFERED"] = "1"
+        p.environment = env
+        p.currentDirectoryURL = Paths.support
+        let log = Paths.support.appendingPathComponent("engine.log")
+        FileManager.default.createFile(atPath: log.path, contents: nil)
+        if let h = try? FileHandle(forWritingTo: log) { p.standardOutput = h; p.standardError = h }
+        p.terminationHandler = { [weak self] proc in
+            Task { @MainActor in
+                guard let self else { return }
+                self.process = nil
+                if case .running = self.state { self.state = .failed("Engine stopped (exit \(proc.terminationStatus)). See engine.log") }
+                else if case .starting = self.state { self.state = .failed("Engine failed to start. See engine.log") }
+            }
+        }
+        do { try p.run() } catch { state = .failed(error.localizedDescription); return }
+        process = p
+        for _ in 0..<60 {
+            try? await Task.sleep(for: .milliseconds(500))
+            if let h = try? await get("/health") {
+                voiceAvailable = h["voice_available"] as? Bool ?? false
+                avatarAvailable = h["avatar_available"] as? Bool ?? false
+                state = .running
+                return
+            }
+        }
+        state = .failed("Engine didn't answer. See engine.log")
+    }
+
+    func stop() {
+        process?.terminate()
+        process = nil
+        if isInstalled { state = .stopped }
+    }
+
+    func ensureRunning() async -> Bool {
+        if case .running = state { return true }
+        await start()
+        if case .running = state { return true }
+        return false
+    }
+
+    // MARK: API
+
+    /// Speaks `text` in the cloned voice; returns the path of the rendered WAV.
+    func say(_ text: String, model: String, reference: String, referenceText: String, speed: Double) async throws -> URL {
+        let out = Paths.temporaryFile("wav")
+        let body: [String: Any] = ["text": text, "model": model, "ref_audio": reference, "ref_text": referenceText,
+                                   "speed": speed, "out": out.path]
+        let r = try await post("/voice/say", body, timeout: 120)
+        guard let path = r["out"] as? String else { throw EngineError.message(r["error"] as? String ?? "no audio") }
+        return URL(fileURLWithPath: path)
+    }
+
+    func loadAvatar(photo: String) async throws {
+        _ = try await post("/avatar/load", ["photo": photo], timeout: 180)
+    }
+
+    /// Renders a lip-synced clip of the portrait speaking `wav`.
+    func render(wav: URL, headMotion: Double = 1.0, emotion: String? = nil) async throws -> URL {
+        let out = Paths.temporaryFile("mp4")
+        var body: [String: Any] = ["wav": wav.path, "out": out.path, "head_motion": headMotion]
+        if let emotion { body["emotion"] = emotion }
+        let r = try await post("/avatar/render", body, timeout: 300)
+        guard let path = r["out"] as? String else { throw EngineError.message(r["error"] as? String ?? "no video") }
+        return URL(fileURLWithPath: path)
+    }
+
+    enum EngineError: LocalizedError {
+        case message(String)
+        var errorDescription: String? { if case .message(let m) = self { return m }; return nil }
+    }
+
+    private func get(_ path: String) async throws -> [String: Any] {
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        req.setValue(token, forHTTPHeaderField: "X-DA-Token")
+        req.timeoutInterval = 2
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return (try JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+    }
+
+    private func post(_ path: String, _ body: [String: Any], timeout: TimeInterval) async throws -> [String: Any] {
+        guard await ensureRunning() else { throw EngineError.message("The local engine isn't running") }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
+        req.httpMethod = "POST"
+        req.setValue(token, forHTTPHeaderField: "X-DA-Token")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = timeout
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            throw EngineError.message(obj["error"] as? String ?? "HTTP \(http.statusCode)")
+        }
+        return obj
+    }
+}

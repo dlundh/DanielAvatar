@@ -1,0 +1,6 @@
+.derived/
+build/
+DanielAvatar.xcodeproj/
+.DS_Store
+*.xcuserstate
+xcuserdata/

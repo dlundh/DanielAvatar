@@ -1,0 +1,147 @@
+import AVFoundation
+
+/// Turns text into audio in the avatar's voice: the owner's cloned voice (local engine),
+/// Apple Personal Voice, or a built-in system voice.
+@MainActor
+final class VoiceSynth: ObservableObject {
+    @Published private(set) var personalVoiceStatus: String = ""
+    @Published var lastError: String?
+
+    private let synthesizer = AVSpeechSynthesizer()
+    private var queueTail: Task<Void, Never>?
+    weak var engine: LocalEngine?
+
+    init() { refreshPersonalVoiceStatus() }
+
+    func refreshPersonalVoiceStatus() {
+        switch AVSpeechSynthesizer.personalVoiceAuthorizationStatus {
+        case .authorized: personalVoiceStatus = personalVoices.isEmpty ? "Allowed, but no Personal Voice has been created yet" : "Ready"
+        case .denied: personalVoiceStatus = "Denied in System Settings"
+        case .unsupported: personalVoiceStatus = "Not supported on this Mac"
+        default: personalVoiceStatus = "Not requested yet"
+        }
+    }
+
+    func requestPersonalVoice() async {
+        _ = await withCheckedContinuation { c in AVSpeechSynthesizer.requestPersonalVoiceAuthorization { c.resume(returning: $0) } }
+        refreshPersonalVoiceStatus()
+    }
+
+    var personalVoices: [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices().filter { $0.voiceTraits.contains(.isPersonalVoice) }
+    }
+
+    /// Natural-sounding English voices, best first: Premium, then Enhanced, then the compact defaults.
+    /// Novelty voices (Zarvox, Trinoids, Bells…) are excluded.
+    var systemVoices: [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices()
+            .filter { $0.language.hasPrefix("en") && !$0.voiceTraits.contains(.isPersonalVoice) && !$0.voiceTraits.contains(.isNoveltyVoice) }
+            .sorted { a, b in
+                if a.quality != b.quality { return a.quality.rawValue > b.quality.rawValue }
+                let ua = a.language == "en-US", ub = b.language == "en-US"
+                if ua != ub { return ua }
+                return a.name < b.name
+            }
+    }
+
+    /// True when only the compact (robotic) system voices are installed.
+    var onlyCompactVoices: Bool { !systemVoices.contains { $0.quality != .default } }
+
+    /// Synthesizes one sentence. Calls are serialized so sentences come out in order.
+    func synthesize(_ text: String, settings: AppSettings) async -> AVAudioPCMBuffer? {
+        let previous = queueTail
+        let job = Task<AVAudioPCMBuffer?, Never> { @MainActor in
+            await previous?.value
+            return await self.render(text, settings: settings)
+        }
+        queueTail = Task { _ = await job.value }
+        return await job.value
+    }
+
+    private func render(_ text: String, settings: AppSettings) async -> AVAudioPCMBuffer? {
+        if settings.voiceEngine == .cloned, let profile = settings.voiceProfile, let engine {
+            do {
+                let url = try await engine.say(text, model: settings.cloneModel, reference: profile.referenceFile,
+                                               referenceText: profile.referenceText, speed: settings.cloneSpeed)
+                defer { try? FileManager.default.removeItem(at: url) }
+                if let buf = PCM.read(url) { return buf }
+            } catch {
+                lastError = "Cloned voice failed (\(error.localizedDescription)); using the system voice."
+            }
+        }
+        return await speakToBuffer(text, settings: settings)
+    }
+
+    private func voice(for settings: AppSettings) -> AVSpeechSynthesisVoice? {
+        if settings.voiceEngine == .personal, let v = personalVoices.first { return v }
+        if !settings.systemVoiceID.isEmpty, let v = AVSpeechSynthesisVoice(identifier: settings.systemVoiceID) { return v }
+        return systemVoices.first ?? AVSpeechSynthesisVoice(language: "en-US")
+    }
+
+    private func speakToBuffer(_ text: String, settings: AppSettings) async -> AVAudioPCMBuffer? {
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = voice(for: settings)
+        utterance.rate = Float(settings.speechRate)
+        var parts: [AVAudioPCMBuffer] = []
+        return await withCheckedContinuation { (c: CheckedContinuation<AVAudioPCMBuffer?, Never>) in
+            var finished = false
+            synthesizer.write(utterance) { buffer in
+                guard !finished else { return }
+                guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else {
+                    finished = true
+                    c.resume(returning: PCM.concat(parts))
+                    return
+                }
+                if let converted = PCM.convert(pcm) { parts.append(converted) }
+            }
+        }
+    }
+}
+
+/// Splits streaming text into speakable sentences.
+struct SentenceSplitter {
+    private var pending = ""
+
+    mutating func push(_ delta: String) -> [String] {
+        pending += delta
+        var out: [String] = []
+        while let r = nextBoundary() {
+            let sentence = String(pending[..<r]).trimmingCharacters(in: .whitespacesAndNewlines)
+            pending = String(pending[r...])
+            if !sentence.isEmpty { out.append(Self.clean(sentence)) }
+        }
+        return out.filter { !$0.isEmpty }
+    }
+
+    mutating func flush() -> String? {
+        let s = Self.clean(pending.trimmingCharacters(in: .whitespacesAndNewlines))
+        pending = ""
+        return s.isEmpty ? nil : s
+    }
+
+    private func nextBoundary() -> String.Index? {
+        var i = pending.startIndex
+        while i < pending.endIndex {
+            let ch = pending[i]
+            let next = pending.index(after: i)
+            if ".!?".contains(ch) || ch == "\n" {
+                if next < pending.endIndex, pending[next].isWhitespace {
+                    let length = pending.distance(from: pending.startIndex, to: i)
+                    if length >= 12 || ch == "\n" { return next }
+                }
+            }
+            i = next
+        }
+        // Long run without punctuation: break at a comma so speech can start.
+        if pending.count > 220, let comma = pending.lastIndex(of: ",") { return pending.index(after: comma) }
+        return nil
+    }
+
+    /// Strips markdown and symbols that shouldn't be read aloud.
+    static func clean(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: #"\[([^\]]+)\]\([^)]+\)"#, with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"[*_`#>|]+"#, with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: #"^\s*([-•]|\d+\.)\s+"#, with: "", options: .regularExpression)
+        return t.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

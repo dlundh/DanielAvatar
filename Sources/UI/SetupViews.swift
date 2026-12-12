@@ -1,0 +1,93 @@
+import SwiftUI
+
+struct SetupView: View {
+    @EnvironmentObject var app: AppModel
+    @State private var tick = 0
+
+    var body: some View {
+        Form {
+            Section {
+                ForEach(app.checks) { c in
+                    HStack(alignment: .top) {
+                        Image(systemName: c.ok ? "checkmark.circle.fill" : "circle").foregroundStyle(c.ok ? .green : .orange).font(.title3)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(c.title).font(.headline)
+                            Text(c.detail).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !c.ok, !["fast", "portrait", "voice"].contains(c.id) {
+                            Button(fixLabel(c.id)) { Task { await app.fix(c.id); tick += 1 } }
+                        }
+                    }
+                }
+            } header: {
+                HStack { Text("Checklist"); Spacer(); Button("Re-check") { Task { await app.checkClaude(); tick += 1 } }.buttonStyle(.borderless) }
+            }
+            .id(tick)
+
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("One-time setup in each meeting app").font(.headline)
+                    Text("• **Camera:** choose “DanielAvatar Camera” in Teams (Settings › Devices), Zoom (Settings › Video) and Meet (Settings › Video). When the avatar isn't running, that camera shows a dark standby frame, so switch back to your FaceTime camera if you're joining yourself.")
+                    Text("• **Microphone:** set the meeting app's microphone to **Default** (or “System default”). DanielAvatar switches the system default to the virtual microphone while the avatar is in a call and switches it back afterwards.")
+                    Text("• **Speaker:** leave it on your normal speakers or headphones; the avatar hears the meeting by capturing the app's audio directly.")
+                }
+                .font(.callout)
+            } header: { Text("Meeting apps") }
+
+            Section {
+                TextField("Claude CLI path (blank = find automatically)", text: $app.settings.claudePath)
+                Picker("Model for talking", selection: $app.settings.chatModel) { modelOptions }
+                Picker("Model in meetings", selection: $app.settings.meetingModel) { modelOptions }
+                Toggle("Use Apple's on-device model for instant decisions", isOn: $app.settings.useFastBrain)
+                TextField("Virtual microphone device", text: $app.settings.virtualMicName)
+                Stepper("Join \(app.settings.joinLeadSeconds) s before start", value: $app.settings.joinLeadSeconds, in: 0...300, step: 15)
+                Toggle("Play the avatar's voice on my speakers during meetings", isOn: $app.settings.monitorLocally)
+                Text("DanielAvatar runs your own `claude` command (Claude Code), signed in with your Claude plan, so its answers count toward your plan's usage. It never reads or stores your Claude credentials.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("Brain & devices") }
+        }
+        .formStyle(.grouped)
+    }
+
+    @ViewBuilder private var modelOptions: some View {
+        Text("Sonnet (fast)").tag("sonnet")
+        Text("Opus (deepest)").tag("opus")
+        Text("Haiku (fastest)").tag("haiku")
+    }
+
+    private func fixLabel(_ id: String) -> String {
+        switch id {
+        case "camera": return "Install camera"
+        case "mic": return "Install BlackHole…"
+        case "claude": return "Install Claude Code…"
+        default: return "Allow"
+        }
+    }
+}
+
+struct PersonaView: View {
+    @EnvironmentObject var app: AppModel
+
+    var body: some View {
+        Form {
+            Section {
+                TextField("Your name", text: $app.settings.ownerName)
+                TextField("Role", text: $app.settings.ownerRole)
+                TextField("How you speak", text: $app.settings.speakingStyle, axis: .vertical).lineLimit(2...4)
+            } header: { Text("Who the avatar is") }
+            Section {
+                TextEditor(text: $app.settings.standInRules).font(.callout).frame(minHeight: 110)
+                Picker("Speak up", selection: $app.settings.respondPolicy) {
+                    ForEach(AppSettings.RespondPolicy.allCases) { Text($0.label).tag($0) }
+                }
+            } header: { Text("Rules in meetings") }
+            Section {
+                TextField("What it says when it joins", text: $app.settings.disclosureLine, axis: .vertical).lineLimit(2...3)
+                Text("Spoken once when disclosure is on for that meeting, along with an “AI stand-in” badge on the video. Many workplaces and some laws require telling people they're talking to an AI or being transcribed; keep it on unless you're sure it isn't needed.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("Disclosure") }
+        }
+        .formStyle(.grouped)
+    }
+}

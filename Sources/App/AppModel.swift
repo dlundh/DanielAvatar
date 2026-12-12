@@ -1,0 +1,286 @@
+import AppKit
+import AVFoundation
+import EventKit
+import Speech
+import SwiftUI
+
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var settings: AppSettings { didSet { if settings != oldValue { settings.save(); settingsChanged(from: oldValue) } } }
+    @Published var autoJoin: Set<String> = []        // meeting ids the avatar will join
+    @Published var discloseOverride: [String: Bool] = [:]
+    @Published private(set) var portraitImage: NSImage?
+    @Published private(set) var faceFound = false
+    @Published var neuralStatus = ""
+    @Published private(set) var claudeStatus = "Checking…"
+
+    let engine = LocalEngine()
+    let voice = VoiceSynth()
+    let voiceLab = VoiceLab()
+    let faceLab = FaceLab()
+    let avatar = AvatarEngine()
+    let camera = VirtualCameraFeeder()
+    let cameraInstaller = CameraExtensionInstaller()
+    let calendar = CalendarService()
+    let knowledge = KnowledgeManager()
+    let listener = SpeechListener()
+    lazy var pipeline = SpeechPipeline(voice: voice, avatar: avatar, engine: engine) { [unowned self] in self.settings }
+    lazy var talk = TalkSession(app: self)
+    lazy var meetingAgent = MeetingAgent(app: self)
+
+    private var scheduler: Timer?
+    private let autoJoinFile = Paths.support.appendingPathComponent("auto-join.json")
+
+    init() {
+        settings = AppSettings.load()
+        voice.engine = engine
+        knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
+        if let data = try? Data(contentsOf: autoJoinFile), let saved = try? JSONDecoder().decode(AutoJoinState.self, from: data) {
+            autoJoin = saved.ids
+            discloseOverride = saved.disclose
+        }
+        let feeder = camera
+        avatar.frameSinks.append { pb in feeder.push(pb) }
+        loadPortrait()
+        avatar.start()
+        pipeline.onSpeakingChanged = { [weak self] speaking in
+            guard let self, !self.meetingAgent.isActive else { return }
+            self.listener.muted = speaking   // half-duplex in talk mode so it doesn't hear itself
+        }
+    }
+
+    func onLaunch() async {
+        await checkClaude()
+        if EKEventStore.authorizationStatus(for: .event) == .fullAccess { await calendar.refresh(icsFeeds: settings.icsFeeds) }
+        calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
+        await knowledge.refreshMCP()
+        if engine.isInstalled, settings.voiceEngine == .cloned || settings.renderer == .neural {
+            await engine.start()
+            if settings.renderer == .neural { await prepareNeural() }
+        }
+        scheduler = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.checkAutoJoin() }
+        }
+    }
+
+    // MARK: Claude
+
+    func checkClaude() async {
+        guard let path = ClaudeSession.locateCLI(preferred: settings.claudePath) else {
+            claudeStatus = "Claude Code CLI not found. Install it (curl -fsSL https://claude.ai/install.sh | bash) and sign in with your Claude plan."
+            return
+        }
+        let r = await Shell.run(path, ["--version"])
+        claudeStatus = r.status == 0 ? "Found \(r.output.trimmingCharacters(in: .whitespacesAndNewlines)) at \(path)" : "Claude CLI at \(path) didn't run: \(r.output.prefix(200))"
+    }
+
+    func claudeOptions(model: String, prompt: String) -> ClaudeSession.Options {
+        var tools = ["Read", "Grep", "Glob", "LS", "TodoWrite"]
+        if settings.allowWebSearch { tools += ["WebSearch", "WebFetch"] }
+        let servers = knowledge.mcpServers.map(\.name)
+        let allowed = settings.enabledMCPServers.isEmpty ? servers : servers.filter { settings.enabledMCPServers.contains($0) }
+        tools += allowed.map { "mcp__\($0)" }
+        return ClaudeSession.Options(executable: ClaudeSession.locateCLI(preferred: settings.claudePath) ?? "/usr/local/bin/claude",
+                                     model: model, systemPrompt: prompt, addDirs: knowledge.readableDirectories, allowedTools: tools)
+    }
+
+    var knowledgeSummary: String {
+        let servers = knowledge.mcpServers.map(\.name).filter { settings.enabledMCPServers.isEmpty || settings.enabledMCPServers.contains($0) }
+        return Persona.knowledgeSection(sources: knowledge.sources, mcpServers: servers)
+    }
+
+    static func describeTool(_ name: String) -> String {
+        switch name {
+        case "Read": return "Reading files…"
+        case "Grep", "Glob", "LS": return "Searching the code and documents…"
+        case "WebSearch", "WebFetch": return "Checking the web…"
+        default:
+            if name.hasPrefix("mcp__") {
+                let server = name.split(separator: "_").dropFirst(2).first.map(String.init) ?? "a connector"
+                return "Looking it up in \(server.capitalized)…"
+            }
+            return "Working…"
+        }
+    }
+
+    // MARK: Audio routing
+
+    func useSpeakers() {
+        guard !meetingAgent.isActive else { return }
+        pipeline.primary.setDevice(nil)
+        pipeline.monitorEnabled = false
+    }
+
+    // MARK: Avatar
+
+    func setPortrait(_ url: URL) {
+        let dest = Paths.avatar.appendingPathComponent("portrait.\(url.pathExtension.isEmpty ? "jpg" : url.pathExtension)")
+        try? FileManager.default.removeItem(at: dest)
+        try? FileManager.default.copyItem(at: url, to: dest)
+        settings.portraitPath = dest.path
+        settings.portraitVideoPath = ""
+        loadPortrait()
+        if settings.renderer == .neural { Task { await prepareNeural() } }
+    }
+
+    /// Uses the Face Lab's results: the best still drives the built-in avatar, the best clip the neural one.
+    func applyFaceReport(_ r: FaceLab.FaceReport) {
+        settings.portraitPath = r.bestStill
+        settings.portraitVideoPath = r.clip ?? ""
+        loadPortrait()
+        if settings.renderer == .neural { Task { await prepareNeural() } }
+    }
+
+    func loadPortrait() {
+        let img = settings.portraitPath.isEmpty ? nil : NSImage(contentsOfFile: settings.portraitPath)
+        portraitImage = img
+        let cg = img?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        faceFound = avatar.setPortrait(cg, background: settings.background)
+    }
+
+    /// Loads the portrait into the neural talking-head model and renders an idle loop.
+    func prepareNeural() async {
+        guard !settings.portraitPath.isEmpty else { neuralStatus = "Choose a photo first."; return }
+        guard await engine.ensureRunning(), engine.avatarAvailable else {
+            neuralStatus = "Install the neural avatar in Avatar & Voice to use it."
+            return
+        }
+        neuralStatus = "Loading your photo into the neural model…"
+        do {
+            let source = !settings.portraitVideoPath.isEmpty && FileManager.default.fileExists(atPath: settings.portraitVideoPath)
+                ? settings.portraitVideoPath : settings.portraitPath
+            try await engine.loadAvatar(photo: source)
+            neuralStatus = "Rendering an idle loop…"
+            let silence = PCM.buffer(from: [Float](repeating: 0, count: 16_000 * 4), sampleRate: 16_000)!
+            let wav = Paths.avatar.appendingPathComponent("idle.wav")
+            try PCM.writeWAV(silence, to: wav, sampleRate: 16_000)
+            let clip = try await engine.render(wav: wav, headMotion: 0.8)
+            if let decoded = await ClipDecoder.frames(of: clip) {
+                // Play forward then backward so the loop is seamless.
+                avatar.setIdleClip(decoded.frames + decoded.frames.reversed(), fps: decoded.fps)
+            }
+            neuralStatus = "Neural avatar ready."
+        } catch {
+            neuralStatus = "Neural avatar: \(error.localizedDescription)"
+        }
+    }
+
+    private func settingsChanged(from old: AppSettings) {
+        if old.background != settings.background { loadPortrait() }
+        if old.renderer != settings.renderer {
+            if settings.renderer == .neural { Task { await prepareNeural() } } else { avatar.setIdleClip(nil, fps: 25) }
+        }
+        if old.icsFeeds != settings.icsFeeds { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
+    }
+
+    // MARK: Voice Lab
+
+    func applyVoiceProfile(_ p: VoiceProfile) {
+        settings.voiceProfile = p
+        settings.speechRate = p.suggestedSystemRate
+        settings.cloneSpeed = p.suggestedCloneSpeed
+    }
+
+    func preview(_ text: String) {
+        useSpeakers()
+        pipeline.silence()
+        var splitter = SentenceSplitter()
+        for s in splitter.push(text + " ") { pipeline.say(s) }
+        if let rest = splitter.flush() { pipeline.say(rest) }
+    }
+
+    // MARK: Meetings
+
+    struct AutoJoinState: Codable { var ids: Set<String>; var disclose: [String: Bool] }
+
+    func setAutoJoin(_ id: String, _ on: Bool) {
+        if on { autoJoin.insert(id) } else { autoJoin.remove(id) }
+        saveAutoJoin()
+    }
+
+    func disclose(for id: String) -> Bool { discloseOverride[id] ?? settings.discloseByDefault }
+    func setDisclose(_ id: String, _ on: Bool) { discloseOverride[id] = on; saveAutoJoin() }
+
+    private func saveAutoJoin() {
+        if let data = try? JSONEncoder().encode(AutoJoinState(ids: autoJoin, disclose: discloseOverride)) { try? data.write(to: autoJoinFile) }
+    }
+
+    func isAutoJoin(_ m: UpcomingMeeting) -> Bool { autoJoin.contains(m.id) || (settings.autoJoinByDefault && m.link != nil) }
+
+    private var joinedIDs: Set<String> = []
+
+    private func checkAutoJoin() async {
+        guard !meetingAgent.isActive else {
+            if let m = meetingAgent.meeting, Date() > m.end.addingTimeInterval(120), meetingAgent.phase == .live {
+                await meetingAgent.leave()   // the meeting ran long past its end time
+            }
+            return
+        }
+        let now = Date()
+        for m in calendar.meetings where isAutoJoin(m) && m.link != nil && !joinedIDs.contains(m.id) {
+            if m.start.addingTimeInterval(-Double(settings.joinLeadSeconds)) <= now, now < m.end {
+                joinedIDs.insert(m.id)
+                await meetingAgent.join(m, disclose: disclose(for: m.id))
+                return
+            }
+        }
+    }
+
+    func joinNow(_ m: UpcomingMeeting) async {
+        joinedIDs.insert(m.id)
+        await meetingAgent.join(m, disclose: disclose(for: m.id))
+    }
+
+    /// Joins a meeting from a pasted link (no calendar event needed).
+    func joinLink(_ text: String, title: String) async {
+        guard let link = MeetingLink.find(in: [text]) else { return }
+        let m = UpcomingMeeting(id: "adhoc-\(UUID().uuidString)", title: title.isEmpty ? "Ad-hoc meeting" : title, start: Date(),
+                                end: Date().addingTimeInterval(3600), calendar: "Link", attendees: [], notes: "", link: link, source: "Link")
+        await meetingAgent.join(m, disclose: settings.discloseByDefault)
+    }
+
+    // MARK: Setup checklist
+
+    struct Check: Identifiable {
+        let id: String
+        let title: String
+        let ok: Bool
+        let detail: String
+    }
+
+    var checks: [Check] {
+        let speechOK = SFSpeechRecognizer.authorizationStatus() == .authorized && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        let vmic = AudioDevices.find(settings.virtualMicName) ?? AudioDevices.find("BlackHole")
+        return [
+            Check(id: "claude", title: "Claude Code CLI (your subscription)", ok: claudeStatus.hasPrefix("Found"), detail: claudeStatus),
+            Check(id: "speech", title: "Microphone & speech recognition", ok: speechOK, detail: speechOK ? "Allowed" : "Needed to talk to the avatar"),
+            Check(id: "fast", title: "Apple on-device model", ok: FastBrain.isAvailable, detail: FastBrain.availabilityDescription + " — used for instant meeting decisions"),
+            Check(id: "calendar", title: "Calendars", ok: EKEventStore.authorizationStatus(for: .event) == .fullAccess, detail: calendar.access),
+            Check(id: "screen", title: "Screen & system audio recording", ok: MeetingCapture.hasPermission(), detail: "Lets the avatar hear and show the meeting"),
+            Check(id: "ax", title: "Accessibility", ok: MeetingJoiner.hasAccessibility, detail: "Lets it press Join / Leave in meeting apps"),
+            Check(id: "camera", title: "DanielAvatar Camera", ok: VirtualCameraFeeder.isInstalled, detail: cameraInstaller.status.isEmpty ? "Virtual webcam for Teams, Zoom and Meet" : cameraInstaller.status),
+            Check(id: "mic", title: "Virtual microphone", ok: vmic != nil, detail: vmic?.name ?? "Install BlackHole 2ch (free)"),
+            Check(id: "portrait", title: "Avatar photo", ok: !settings.portraitPath.isEmpty, detail: faceFound ? "Face found" : "Choose a front-facing photo"),
+            Check(id: "voice", title: "Your voice", ok: settings.voiceProfile != nil || settings.voiceEngine == .personal, detail: settings.voiceProfile.map { "Analyzed: \($0.pitchDescription) pitch, \($0.paceDescription) pace" } ?? "Record a sample in Voice Lab"),
+        ]
+    }
+
+    func fix(_ id: String) async {
+        switch id {
+        case "speech": _ = await SpeechListener.requestPermissions()
+        case "calendar": await calendar.requestAccess(); await calendar.refresh(icsFeeds: settings.icsFeeds)
+        case "screen": MeetingCapture.requestPermission()
+        case "ax": MeetingJoiner.requestAccessibility()
+        case "camera": cameraInstaller.activate()
+        case "mic": runInTerminal("brew install --cask blackhole-2ch")
+        case "claude": runInTerminal("curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude")
+        default: break
+        }
+        objectWillChange.send()
+    }
+
+    func runInTerminal(_ command: String) {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        NSAppleScript(source: "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell")?.executeAndReturnError(nil)
+    }
+}

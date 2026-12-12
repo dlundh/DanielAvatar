@@ -1,0 +1,77 @@
+import AppKit
+import AVFoundation
+import ScreenCaptureKit
+
+/// Captures the meeting app's audio (what other participants say) and a low-frame-rate view of its
+/// window for the monitor console, using ScreenCaptureKit. No loopback driver is needed for listening.
+final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    private var stream: SCStream?
+    private let audioQueue = DispatchQueue(label: "com.dlundh.DanielAvatar.capture.audio")
+    private let videoQueue = DispatchQueue(label: "com.dlundh.DanielAvatar.capture.video")
+    var onAudio: ((AVAudioPCMBuffer) -> Void)?
+    var onFrame: ((CGImage) -> Void)?
+    var onError: ((String) -> Void)?
+    private let ciContext = CIContext()
+    private var lastFrame = Date.distantPast
+
+    static func hasPermission() -> Bool { CGPreflightScreenCaptureAccess() }
+    static func requestPermission() { CGRequestScreenCaptureAccess() }
+
+    func start(bundleIDs: [String]) async throws -> String {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+        let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+        guard let app = content.applications.first(where: { bundleIDs.contains($0.bundleIdentifier) && running.contains($0.bundleIdentifier) })
+            ?? content.applications.first(where: { bundleIDs.contains($0.bundleIdentifier) }),
+            let display = content.displays.first else {
+            throw NSError(domain: "DanielAvatar", code: 10, userInfo: [NSLocalizedDescriptionKey: "The meeting app isn't running yet."])
+        }
+        // Prefer the app's biggest window for the monitor view; audio comes from the whole app either way.
+        let windows = content.windows.filter { $0.owningApplication?.bundleIdentifier == app.bundleIdentifier && $0.frame.width > 300 }
+        let filter: SCContentFilter
+        if let main = windows.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
+            filter = SCContentFilter(desktopIndependentWindow: main)
+        } else {
+            filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+        }
+        let config = SCStreamConfiguration()
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 1
+        config.excludesCurrentProcessAudio = true
+        config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
+        config.width = 1280
+        config.height = 800
+        config.queueDepth = 4
+        config.showsCursor = false
+
+        let s = SCStream(filter: filter, configuration: config, delegate: self)
+        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+        try await s.startCapture()
+        stream = s
+        return app.applicationName
+    }
+
+    func stop() async {
+        try? await stream?.stopCapture()
+        stream = nil
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        switch type {
+        case .audio:
+            if let pcm = PCM.from(sampleBuffer: sampleBuffer) { onAudio?(pcm) }
+        case .screen:
+            guard Date().timeIntervalSince(lastFrame) > 0.15, let pb = sampleBuffer.imageBuffer else { return }
+            lastFrame = Date()
+            let ci = CIImage(cvPixelBuffer: pb)
+            if let cg = ciContext.createCGImage(ci, from: ci.extent) { onFrame?(cg) }
+        default:
+            break
+        }
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError?(error.localizedDescription)
+    }
+}

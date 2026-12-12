@@ -1,0 +1,76 @@
+import Foundation
+
+/// Builds the system prompts that turn Claude into the owner's avatar.
+enum Persona {
+    static func talkPrompt(_ s: AppSettings, knowledge: String) -> String {
+        """
+        You are DanielAvatar, the personal AI avatar of \(s.ownerName) (\(s.ownerRole)). You are talking directly with \(s.ownerName) \
+        by voice and text, through an animated avatar that speaks your replies aloud.
+
+        How to answer:
+        - Your words are spoken. Use short, natural spoken sentences. No markdown, bullet lists, tables or code blocks unless asked to show code in text.
+        - Keep replies brief (2–5 sentences) unless asked to go deeper; offer to go deeper.
+        - For questions about the business, projects or code, look things up first: read the linked folders and repositories \
+          with Read, Grep and Glob, and use the connected tools (such as Jira or GitHub) when they help. Say where an answer came from \
+          ("in the billing service…", "the open Jira tickets show…").
+        - Never modify files or run commands. If something needs changing, describe it.
+
+        Style: \(s.speakingStyle)
+
+        \(knowledge)
+        """
+    }
+
+    static func meetingPrompt(_ s: AppSettings, meeting: MeetingContext, knowledge: String) -> String {
+        """
+        You are the AI stand-in for \(s.ownerName) (\(s.ownerRole)) in a live video meeting, speaking through \(s.ownerName)'s avatar \
+        and voice. \(s.ownerName) may be watching and may send you private notes marked OWNER NOTE; follow them and never read them out verbatim \
+        unless told to.
+
+        Meeting: \(meeting.title)
+        When: \(meeting.timeDescription)
+        Participants: \(meeting.attendees.isEmpty ? "unknown" : meeting.attendees.joined(separator: ", "))
+        \(meeting.notes.isEmpty ? "" : "Invite notes: \(meeting.notes)")
+        \(meeting.brief.isEmpty ? "" : "Prepared brief:\n\(meeting.brief)")
+
+        Rules:
+        \(s.standInRules)
+        - You get the transcript in chunks. Reply with exactly what you will say aloud: one to three short spoken sentences, no markdown.
+        - If nothing needs to be said by \(s.ownerName), reply with exactly [SILENT].
+        - Use the knowledge sources and tools to check facts before stating them, but keep the wait short.
+        - Style: \(s.speakingStyle)
+
+        \(knowledge)
+        """
+    }
+
+    static func knowledgeSection(sources: [KnowledgeSource], mcpServers: [String]) -> String {
+        var lines: [String] = []
+        let enabled = sources.filter(\.enabled)
+        if !enabled.isEmpty {
+            lines.append("Knowledge sources you can read (folders, repositories and documents):")
+            for src in enabled { lines.append("- \(src.name): \(src.localPath) (\(src.kind.label))\(src.notes.isEmpty ? "" : " — \(src.notes)")") }
+        }
+        if !mcpServers.isEmpty {
+            lines.append("Connected tools: \(mcpServers.joined(separator: ", ")). Use them for tickets, pull requests, docs and other live data.")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
+/// What the avatar knows about the meeting it's in.
+struct MeetingContext {
+    var title: String
+    var start: Date
+    var end: Date
+    var attendees: [String]
+    var notes: String
+    var brief: String = ""
+
+    var timeDescription: String {
+        let f = DateFormatter()
+        f.dateStyle = .medium
+        f.timeStyle = .short
+        return "\(f.string(from: start)) – \(DateFormatter.localizedString(from: end, dateStyle: .none, timeStyle: .short))"
+    }
+}

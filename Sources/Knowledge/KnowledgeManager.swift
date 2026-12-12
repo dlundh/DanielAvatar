@@ -1,0 +1,174 @@
+import AppKit
+import Foundation
+
+/// The knowledge-base section: linked folders, documents and repositories (indexed locally and
+/// readable by Claude), plus live connectors such as Jira and GitHub that Claude reaches through MCP.
+@MainActor
+final class KnowledgeManager: ObservableObject {
+    @Published private(set) var sources: [KnowledgeSource] = []
+    @Published private(set) var mcpServers: [MCPServer] = []
+    @Published var status = ""
+    @Published private(set) var busy = false
+
+    let store = KnowledgeStore()
+    private let file = Paths.support.appendingPathComponent("knowledge-sources.json")
+    var claudePath: () -> String? = { nil }
+
+    struct MCPServer: Identifiable, Equatable {
+        var id: String { name }
+        let name: String
+        let detail: String
+        let connected: Bool
+    }
+
+    struct Preset: Identifiable {
+        var id: String { name }
+        let name: String
+        let label: String
+        let args: [String]
+        let help: String
+    }
+
+    static let presets: [Preset] = [
+        Preset(name: "atlassian", label: "Jira & Confluence (Atlassian)",
+               args: ["mcp", "add", "--scope", "user", "--transport", "http", "atlassian", "https://mcp.atlassian.com/v1/mcp"],
+               help: "Atlassian's official remote server. Sign in when Claude asks (run /mcp once in Terminal)."),
+        Preset(name: "github", label: "GitHub",
+               args: ["mcp", "add", "--scope", "user", "--transport", "http", "github", "https://api.githubcopilot.com/mcp/"],
+               help: "GitHub's official remote server: issues, pull requests and code search across your repos."),
+        Preset(name: "notion", label: "Notion",
+               args: ["mcp", "add", "--scope", "user", "--transport", "http", "notion", "https://mcp.notion.com/mcp"],
+               help: "Notion pages and databases."),
+        Preset(name: "linear", label: "Linear",
+               args: ["mcp", "add", "--scope", "user", "--transport", "http", "linear", "https://mcp.linear.app/mcp"],
+               help: "Linear issues and projects."),
+    ]
+
+    init() {
+        if let data = try? Data(contentsOf: file), let s = try? JSONDecoder().decode([KnowledgeSource].self, from: data) { sources = s }
+    }
+
+    private func save() {
+        if let data = try? JSONEncoder().encode(sources) { try? data.write(to: file, options: .atomic) }
+    }
+
+    // MARK: sources
+
+    func addLocal(_ url: URL) {
+        var isDir: ObjCBool = false
+        FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
+        let isRepo = FileManager.default.fileExists(atPath: url.appendingPathComponent(".git").path)
+        let kind: KnowledgeSource.Kind = !isDir.boolValue ? .document : (isRepo ? .repository : .folder)
+        let src = KnowledgeSource(kind: kind, name: url.lastPathComponent, localPath: url.path)
+        sources.append(src)
+        save()
+        Task { await reindex(src.id) }
+    }
+
+    /// Clones a Git repository (GitHub, Bitbucket, Azure DevOps…) using your existing git credentials.
+    func addRemoteRepo(_ remote: String) async {
+        let trimmed = remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let name = URL(string: trimmed)?.deletingPathExtension().lastPathComponent ?? "repo"
+        let dest = Paths.repos.appendingPathComponent(name)
+        busy = true
+        status = "Cloning \(trimmed)…"
+        if !FileManager.default.fileExists(atPath: dest.path) {
+            let r = await Shell.run("/usr/bin/git", ["clone", "--depth", "50", trimmed, dest.path])
+            guard r.status == 0 else { status = "Clone failed: \(r.output.suffix(300))"; busy = false; return }
+        }
+        let src = KnowledgeSource(kind: .repository, name: name, localPath: dest.path, remoteURL: trimmed)
+        sources.append(src)
+        save()
+        busy = false
+        await reindex(src.id)
+    }
+
+    func toggle(_ id: UUID) {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[i].enabled.toggle()
+        save()
+    }
+
+    func setNotes(_ id: UUID, _ notes: String) {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        sources[i].notes = notes
+        save()
+    }
+
+    func remove(_ id: UUID) {
+        guard let src = sources.first(where: { $0.id == id }) else { return }
+        store.remove(src)
+        sources.removeAll { $0.id == id }
+        save()
+    }
+
+    func reindex(_ id: UUID) async {
+        guard let i = sources.firstIndex(where: { $0.id == id }) else { return }
+        busy = true
+        var src = sources[i]
+        if !src.remoteURL.isEmpty {
+            status = "Pulling \(src.name)…"
+            _ = await Shell.run("/usr/bin/git", ["-C", src.localPath, "pull", "--ff-only"])
+        }
+        let store = self.store
+        let n = await Task.detached(priority: .utility) {
+            await store.index(src) { msg in Task { @MainActor in self.status = msg } }
+        }.value
+        src.chunkCount = n
+        src.lastIndexed = Date()
+        if let j = sources.firstIndex(where: { $0.id == id }) { sources[j] = src }
+        save()
+        busy = false
+    }
+
+    func reindexAll() async { for s in sources { await reindex(s.id) } }
+
+    func context(for query: String) -> String {
+        KnowledgeStore.contextBlock(store.search(query, sources: sources))
+    }
+
+    /// Folders Claude may read directly (enabled sources; documents contribute their folder).
+    var readableDirectories: [String] {
+        Array(Set(sources.filter(\.enabled).map { $0.kind == .document ? URL(fileURLWithPath: $0.localPath).deletingLastPathComponent().path : $0.localPath }))
+    }
+
+    // MARK: MCP connectors (configured in your Claude Code user settings, shared with the CLI)
+
+    func refreshMCP() async {
+        guard let claude = claudePath() else { mcpServers = []; return }
+        let r = await Shell.run(claude, ["mcp", "list"])
+        var list: [MCPServer] = []
+        for line in r.output.split(whereSeparator: \.isNewline) {
+            let s = String(line)
+            guard let colon = s.firstIndex(of: ":"), !s.hasPrefix("Checking") else { continue }
+            let name = String(s[..<colon]).trimmingCharacters(in: .whitespaces)
+            guard !name.isEmpty, !name.contains(" ") else { continue }
+            let detail = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            list.append(MCPServer(name: name, detail: detail, connected: detail.contains("✓") || detail.localizedCaseInsensitiveContains("connected") && !detail.localizedCaseInsensitiveContains("failed")))
+        }
+        mcpServers = list
+    }
+
+    func addPreset(_ p: Preset) async {
+        guard let claude = claudePath() else { status = "Claude CLI not found."; return }
+        status = "Adding \(p.label)…"
+        let r = await Shell.run(claude, p.args)
+        status = r.status == 0 ? "\(p.label) added. If it needs sign-in, use “Sign in to connectors”." : "Couldn't add: \(r.output.suffix(300))"
+        await refreshMCP()
+    }
+
+    func addCustomMCP(name: String, url: String) async {
+        guard let claude = claudePath(), !name.isEmpty, !url.isEmpty else { return }
+        let r = await Shell.run(claude, ["mcp", "add", "--scope", "user", "--transport", "http", name, url])
+        status = r.status == 0 ? "\(name) added." : "Couldn't add: \(r.output.suffix(300))"
+        await refreshMCP()
+    }
+
+    /// Opens Terminal with Claude Code's /mcp screen, where OAuth sign-in for connectors happens.
+    func openMCPSignIn() {
+        guard let claude = claudePath() else { return }
+        let script = "tell application \"Terminal\" to do script \"cd ~ && '\(claude)' /mcp\"\ntell application \"Terminal\" to activate"
+        NSAppleScript(source: script)?.executeAndReturnError(nil)
+    }
+}

@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""DanielAvatar local engine.
+
+A small HTTP server on 127.0.0.1 that the DanielAvatar app starts in the background.
+It hosts the two optional neural models, both free and running on this Mac:
+
+  * voice cloning  - mlx-audio (default model: Chatterbox, MIT), cloned from a reference clip
+  * talking head   - ampixa-talkinghead (Ditto/LivePortrait-derived, Apache-2.0), one photo + audio -> mp4
+
+Nothing leaves the machine. Only the app talks to it (it binds to localhost and checks a token).
+"""
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+TOKEN = os.environ.get("DA_ENGINE_TOKEN", "")
+LOCK = threading.Lock()
+STATE = {"avatar": None, "avatar_photo": None, "voice": None, "voice_model": None}
+
+
+def write_wav(path, samples, sample_rate):
+    import numpy as np
+    data = np.asarray(samples, dtype=np.float32).reshape(-1)
+    data = np.clip(data, -1.0, 1.0)
+    pcm = (data * 32767.0).astype("<i2").tobytes()
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(int(sample_rate))
+        w.writeframes(pcm)
+    return len(data) / float(sample_rate)
+
+
+def load_voice(model_id):
+    from mlx_audio.tts.utils import load_model
+    if STATE["voice_model"] != model_id:
+        STATE["voice"] = load_model(model_id)
+        STATE["voice_model"] = model_id
+    return STATE["voice"]
+
+
+def voice_say(body):
+    import numpy as np
+    model = load_voice(body.get("model") or "mlx-community/chatterbox-fp16")
+    kwargs = {"text": body["text"]}
+    if body.get("ref_audio"):
+        kwargs["ref_audio"] = body["ref_audio"]
+    if body.get("ref_text"):
+        kwargs["ref_text"] = body["ref_text"]
+    if body.get("speed"):
+        kwargs["speed"] = float(body["speed"])
+    started = time.time()
+    chunks, sample_rate = [], None
+    try:
+        results = model.generate(**kwargs)
+    except TypeError:
+        # Some models don't take speed / ref_text; retry with the essentials.
+        kwargs.pop("speed", None)
+        try:
+            results = model.generate(**kwargs)
+        except TypeError:
+            kwargs.pop("ref_text", None)
+            results = model.generate(**kwargs)
+    for r in results:
+        chunks.append(np.array(r.audio, dtype=np.float32).reshape(-1))
+        sample_rate = getattr(r, "sample_rate", None) or sample_rate
+    sample_rate = sample_rate or getattr(model, "sample_rate", 24000)
+    audio = np.concatenate(chunks) if chunks else np.zeros(1, dtype=np.float32)
+    seconds = write_wav(body["out"], audio, sample_rate)
+    return {"out": body["out"], "sample_rate": sample_rate, "seconds": seconds, "elapsed": time.time() - started}
+
+
+def avatar_load(body):
+    from ampixa_talkinghead import Avatar
+    import ampixa_talkinghead
+    photo = body["photo"]
+    if STATE["avatar_photo"] != photo or STATE["avatar"] is None:
+        STATE["avatar"] = Avatar(photo)
+        STATE["avatar_photo"] = photo
+    report = {}
+    try:
+        report = ampixa_talkinghead.device_report()
+    except Exception:
+        pass
+    return {"ok": True, "device": report}
+
+
+def avatar_render(body):
+    if STATE["avatar"] is None:
+        raise RuntimeError("avatar not loaded")
+    started = time.time()
+    kwargs = {}
+    for key in ("emotion", "head_motion", "gestures", "seed"):
+        if body.get(key) is not None:
+            kwargs[key] = body[key]
+    out = STATE["avatar"].speak(body["wav"], body["out"], **kwargs)
+    stats = getattr(STATE["avatar"], "last_stats", None)
+    return {"out": str(out), "elapsed": time.time() - started, "stats": str(stats) if stats is not None else None}
+
+
+def health(_body=None):
+    def has(mod):
+        try:
+            __import__(mod)
+            return True
+        except Exception:
+            return False
+    return {
+        "ok": True,
+        "voice_available": has("mlx_audio"),
+        "avatar_available": has("ampixa_talkinghead"),
+        "voice_model": STATE["voice_model"],
+        "avatar_photo": STATE["avatar_photo"],
+        "python": sys.version.split()[0],
+    }
+
+
+ROUTES = {
+    "/health": health,
+    "/voice/say": voice_say,
+    "/avatar/load": avatar_load,
+    "/avatar/render": avatar_render,
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[engine] " + (fmt % args) + "\n")
+
+    def _reply(self, code, obj):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _handle(self, body):
+        if TOKEN and self.headers.get("X-DA-Token") != TOKEN:
+            return self._reply(403, {"error": "bad token"})
+        route = ROUTES.get(self.path)
+        if route is None:
+            return self._reply(404, {"error": "not found"})
+        try:
+            if route is health:
+                return self._reply(200, health())
+            with LOCK:
+                return self._reply(200, route(body))
+        except Exception as exc:
+            traceback.print_exc()
+            return self._reply(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+    def do_GET(self):
+        self._handle({})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            return self._reply(400, {"error": "bad json"})
+        self._handle(body)
+
+
+def main():
+    port = int(os.environ.get("DA_ENGINE_PORT", "47811"))
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    sys.stderr.write(f"[engine] listening on 127.0.0.1:{port}\n")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

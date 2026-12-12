@@ -1,0 +1,116 @@
+import SwiftUI
+
+@main
+struct DanielAvatarApp: App {
+    @StateObject private var app = AppModel()
+
+    var body: some Scene {
+        WindowGroup("DanielAvatar") {
+            RootView()
+                .environmentObject(app)
+                .environmentObject(app.talk)
+                .environmentObject(app.meetingAgent)
+                .environmentObject(app.knowledge)
+                .environmentObject(app.calendar)
+                .environmentObject(app.pipeline)
+                .environmentObject(app.engine)
+                .environmentObject(app.voice)
+                .environmentObject(app.voiceLab)
+                .environmentObject(app.faceLab)
+                .environmentObject(app.listener)
+                .frame(minWidth: 1060, minHeight: 700)
+                .task { await app.onLaunch() }
+        }
+        .windowToolbarStyle(.unified)
+        .commands {
+            CommandGroup(replacing: .newItem) {}
+        }
+    }
+}
+
+enum AppSection: String, CaseIterable, Identifiable {
+    case talk = "Talk", meetings = "Meetings", console = "Live Console", knowledge = "Knowledge", avatar = "Avatar & Voice", persona = "Persona", setup = "Setup"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .talk: return "bubble.left.and.text.bubble.right"
+        case .meetings: return "calendar"
+        case .console: return "dot.radiowaves.left.and.right"
+        case .knowledge: return "books.vertical"
+        case .avatar: return "person.crop.square.badge.camera"
+        case .persona: return "person.text.rectangle"
+        case .setup: return "checklist"
+        }
+    }
+}
+
+struct RootView: View {
+    @EnvironmentObject var app: AppModel
+    @EnvironmentObject var agent: MeetingAgent
+    @State private var section: AppSection = .talk
+
+    var body: some View {
+        NavigationSplitView {
+            List(AppSection.allCases, selection: $section) { s in
+                HStack {
+                    Label(s.rawValue, systemImage: s.icon)
+                    Spacer()
+                    if s == .console, agent.isActive {
+                        Circle().fill(.red).frame(width: 8, height: 8)
+                    }
+                    if s == .setup, app.checks.contains(where: { !$0.ok }) {
+                        Text("\(app.checks.filter { !$0.ok }.count)").font(.caption2.monospacedDigit())
+                            .padding(.horizontal, 5).background(.orange.opacity(0.25), in: Capsule())
+                    }
+                }
+                .tag(s)
+            }
+            .navigationSplitViewColumnWidth(min: 190, ideal: 210)
+        } detail: {
+            Group {
+                switch section {
+                case .talk: TalkView()
+                case .meetings: MeetingsView(openConsole: { section = .console })
+                case .console: ConsoleView()
+                case .knowledge: KnowledgeView()
+                case .avatar: AvatarVoiceView()
+                case .persona: PersonaView()
+                case .setup: SetupView()
+                }
+            }
+            .navigationTitle(section.rawValue)
+        }
+        .onChange(of: agent.phase) { _, phase in
+            if phase == .preparing { section = .console }
+        }
+    }
+}
+
+/// Live view of the avatar exactly as the virtual camera sends it.
+struct AvatarPreview: NSViewRepresentable {
+    let engine: AvatarEngine
+
+    func makeNSView(context: Context) -> NSView {
+        let v = NSView()
+        v.wantsLayer = true
+        let layer = CALayer()
+        layer.contentsGravity = .resizeAspect
+        layer.backgroundColor = NSColor.black.cgColor
+        layer.cornerRadius = 12
+        layer.masksToBounds = true
+        v.layer = layer
+        engine.attachPreview(layer)
+        return v
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+struct StatusPill: View {
+    let text: String
+    var color: Color = .secondary
+    var body: some View {
+        Text(text).font(.caption.weight(.medium)).padding(.horizontal, 8).padding(.vertical, 3)
+            .background(color.opacity(0.15), in: Capsule()).foregroundStyle(color)
+    }
+}

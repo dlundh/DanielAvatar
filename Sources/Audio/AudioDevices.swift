@@ -1,0 +1,135 @@
+import AVFoundation
+import CoreAudio
+import AudioToolbox
+
+struct AudioDevice: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let name: String
+    let uid: String
+    let inputs: Int
+    let outputs: Int
+}
+
+/// Core Audio device lookup, plus switching the system default microphone (used so meeting apps
+/// set to "Default" hear the avatar through the virtual microphone, and hear you again afterwards).
+enum AudioDevices {
+    static func all() -> [AudioDevice] {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr else { return [] }
+        var ids = [AudioDeviceID](repeating: 0, count: Int(size) / MemoryLayout<AudioDeviceID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &ids) == noErr else { return [] }
+        return ids.map { id in
+            AudioDevice(id: id, name: string(id, kAudioObjectPropertyName) ?? "Device \(id)",
+                        uid: string(id, kAudioDevicePropertyDeviceUID) ?? "",
+                        inputs: channels(id, scope: kAudioObjectPropertyScopeInput),
+                        outputs: channels(id, scope: kAudioObjectPropertyScopeOutput))
+        }
+    }
+
+    static func find(_ nameContains: String, output: Bool? = nil) -> AudioDevice? {
+        all().first { d in
+            d.name.localizedCaseInsensitiveContains(nameContains) &&
+                (output == nil || (output! ? d.outputs > 0 : d.inputs > 0))
+        }
+    }
+
+    static var defaultInput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultInputDevice) }
+    static var defaultOutput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultOutputDevice) }
+
+    @discardableResult
+    static func setDefaultInput(_ id: AudioDeviceID) -> Bool {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var dev = id
+        return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil,
+                                          UInt32(MemoryLayout<AudioDeviceID>.size), &dev) == noErr
+    }
+
+    static func name(of id: AudioDeviceID) -> String { string(id, kAudioObjectPropertyName) ?? "Unknown" }
+
+    private static func systemDevice(_ selector: AudioObjectPropertySelector) -> AudioDeviceID {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var id = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &id)
+        return id
+    }
+
+    private static func string(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, &value) == noErr, let value else { return nil }
+        return value.takeRetainedValue() as String
+    }
+
+    private static func channels(_ id: AudioObjectID, scope: AudioObjectPropertyScope) -> Int {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+}
+
+/// Plays the avatar's speech. One instance plays to the speakers (talk mode, local monitoring),
+/// another plays into the virtual microphone during meetings.
+final class AudioOut {
+    private let engine = AVAudioEngine()
+    private let player = AVAudioPlayerNode()
+    private(set) var deviceID: AudioDeviceID?
+    var volume: Float { get { player.volume } set { player.volume = newValue } }
+
+    init() {
+        engine.attach(player)
+        engine.connect(player, to: engine.mainMixerNode, format: PCM.standard)
+    }
+
+    /// Routes output to a specific device (nil = system default).
+    func setDevice(_ id: AudioDeviceID?) {
+        guard id != deviceID else { return }
+        let wasRunning = engine.isRunning
+        engine.stop()
+        deviceID = id
+        if var dev = id ?? Optional(AudioDevices.defaultOutput), let unit = engine.outputNode.audioUnit {
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        if wasRunning { try? start() }
+    }
+
+    func start() throws {
+        if !engine.isRunning {
+            engine.prepare()
+            try engine.start()
+        }
+    }
+
+    /// Plays a buffer and returns when it has been heard (or when `stop()` is called).
+    func play(_ buffer: AVAudioPCMBuffer) async {
+        guard let buf = PCM.convert(buffer) else { return }
+        do { try start() } catch { return }
+        if !player.isPlaying { player.play() }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in c.resume() }
+        }
+    }
+
+    /// Fire-and-forget playback (used for the local monitor copy).
+    func enqueue(_ buffer: AVAudioPCMBuffer) {
+        guard let buf = PCM.convert(buffer), (try? start()) != nil else { return }
+        if !player.isPlaying { player.play() }
+        player.scheduleBuffer(buf, completionHandler: nil)
+    }
+
+    func stop() { player.stop() }
+
+    /// Seconds of audio the device adds before the listener hears it.
+    var outputLatency: TimeInterval { engine.outputNode.presentationLatency }
+}
