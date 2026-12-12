@@ -160,6 +160,22 @@ struct SentenceSplitter {
 
     /// Splits a long sentence at natural pauses (commas, semicolons, dashes, "and"/"but"/"so"/"because")
     /// into pieces of roughly a dozen words, so each piece is quick to voice and speech never runs dry.
+    /// The first piece of a reply: short (about 4–7 words, ending at a natural pause where possible), because
+    /// how fast it's voiced decides how soon the avatar starts talking. The rest follows in normal phrases.
+    static func openingPhrases(_ sentence: String) -> [String] {
+        let words = sentence.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard words.count > 9 else { return [sentence] }
+        var cut = 0
+        for i in 3..<min(8, words.count - 3) where words[i].last.map({ ",;:—".contains($0) }) == true { cut = i + 1; break }
+        if cut == 0 {
+            let joiners: Set<String> = ["and", "but", "so", "because", "which", "while", "then", "or", "that", "with", "for", "to"]
+            if let j = (4..<min(8, words.count - 3)).first(where: { joiners.contains(words[$0].lowercased()) }) { cut = j } else { cut = 6 }
+        }
+        let head = words[..<cut].joined(separator: " ")
+        let tail = words[cut...].joined(separator: " ")
+        return [head] + phrases(tail)
+    }
+
     static func phrases(_ sentence: String, maxWords: Int = 14) -> [String] {
         let words = sentence.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
         guard words.count > maxWords else { return [sentence] }

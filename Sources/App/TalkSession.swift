@@ -57,7 +57,7 @@ final class TalkSession: ObservableObject {
         if handsFree {
             app.useSpeakers()
             app.listener.muted = false
-            app.listener.endpointSilence = 0.7
+            app.listener.endpointSilence = 0.6
             app.listener.onPartial = { [weak self] text in self?.checkBargeIn(text) }
             app.listener.onUtterance = { [weak self] text in self?.heard(text) }
             app.pipeline.onSpeakingChanged = { [weak self] speaking in if !speaking { self?.lastAvatarSpeech = Date() } }
@@ -158,7 +158,16 @@ final class TalkSession: ObservableObject {
         // something up, or when a real question takes a while. Never for "hello" or small talk.
         filler?.cancel()
         spokeThisTurn = false
-        if speakReplies, Self.isSubstantive(text) {
+        // Answer the way a person does: a short, natural opener the instant the question ends (pre-voiced, so
+        // it plays with no wait), while the real answer is written and voiced behind it.
+        var opener: String?
+        if speakReplies, performed.isEmpty, Self.isSubstantive(text), let o = pickOpener(for: text), app.pipeline.hasClip(o) {
+            opener = o
+            spokeThisTurn = true
+            remember(o)
+            app.pipeline.sayFiller(o)
+            TurnClock.mark("opener: \(o)")
+        } else if speakReplies, Self.isSubstantive(text) {
             filler = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(3200))
                 guard !Task.isCancelled, myTurn == self.turn else { return }
@@ -171,9 +180,18 @@ final class TalkSession: ObservableObject {
                 let session = try self.ensureSession()
                 let context = await self.app.knowledge.context(for: text)
                 var prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
+                if let id = UserDefaults.standard.string(forKey: "atlassianCloudId"),
+                   text.range(of: #"\b(jira|ticket|tickets|sprint|story|stories|issue|issues|epic|confluence|backlog|board)\b"#,
+                              options: [.regularExpression, .caseInsensitive]) != nil {
+                    prompt += "\n\n(Atlassian cloudId: \(id). Use it directly.)"
+                }
+                if let opener {
+                    prompt += "\n\n(You've already said \"\(opener)\" out loud. Continue straight on from it: don't repeat it, don't greet, don't say you'll check again.)"
+                }
                 if !performed.isEmpty {
                     prompt += "\n\n(Your avatar already did this on screen: \(performed.joined(separator: ", ")). Don't add those cues again; reply briefly.)"
                 }
+                TurnClock.mark("sent to Claude")
                 var splitter = SentenceSplitter()
                 var first = true
                 for try await piece in session.ask(prompt) {
@@ -226,6 +244,19 @@ final class TalkSession: ObservableObject {
         playFiller("Let me look that up.")
     }
 
+    private var lastOpener = ""
+
+    /// "Let me check." for things that need a lookup; a thinking sound for opinions and explanations.
+    private func pickOpener(for text: String) -> String? {
+        let t = text.lowercased()
+        let lookup = t.range(of: #"\b(jira|ticket|sprint|story|issue|bug|pr|pull request|repo|github|code|commit|branch|deploy|build|status|blocked|blocking|working on|deadline|meeting|calendar|email|doc|document|file|folder|notes|find|check|look up|look at|show me|how many|which|when is|where is|latest|recent)\b"#,
+                            options: .regularExpression) != nil
+        let options = (lookup ? SpeechPipeline.lookupOpeners : SpeechPipeline.thinkingOpeners).filter { $0 != lastOpener }
+        guard let pick = options.randomElement() else { return nil }
+        lastOpener = pick
+        return pick
+    }
+
     /// A real question or request, as opposed to a greeting, thanks or a one-word reply.
     static func isSubstantive(_ text: String) -> Bool {
         let w = words(text)
@@ -256,6 +287,14 @@ final class TalkSession: ObservableObject {
             Task { @MainActor in
                 self?.activity = AppModel.describeTool(name)
                 self?.toolStarted()
+            }
+        }
+        s.onToolResult = { [weak self] text in Task { @MainActor in self?.app.learnFromToolResult(text) } }
+        s.onInit = { [weak self] tools in
+            Task { @MainActor in
+                guard let self, self.app.learnTools(tools), !self.thinking, !self.app.pipeline.isSpeaking else { return }
+                Diagnostics.log("Connector tools changed; restarting the avatar's session to allow the read-only ones")
+                self.restartQuietly()
             }
         }
         let settings = app.settings

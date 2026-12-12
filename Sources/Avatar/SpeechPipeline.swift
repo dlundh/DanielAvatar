@@ -26,6 +26,10 @@ final class SpeechPipeline: ObservableObject {
     var out: AudioOut { echoOut ?? primary }
 
     private var generation = 0
+    /// True while a cloned-voice phrase is being voiced or played.
+    private var isStreaming = false
+    /// When the last speech scheduled on the live face ends (to tell a fresh start from a continuation).
+    private var lastLiveEnd = 0.0
     /// A queued sentence: either already voiced (system voice, fillers) or to be streamed from the cloned voice.
     private enum Item {
         case prepared(Task<Prepared?, Never>)
@@ -57,14 +61,20 @@ final class SpeechPipeline: ObservableObject {
     // MARK: fillers
 
     static let fillers = ["Hmm, good question.", "Let me look that up.", "Let me check on that.", "Sure, one second."]
+    /// Said the instant a question ends, while the real answer is being written (see TalkSession).
+    static let lookupOpeners = ["Let me check.", "Let me take a look.", "Sure, let me check."]
+    static let thinkingOpeners = ["Good question.", "Hmm, let me think.", "Okay, so."]
+    private static var allClips: [String] { fillers + lookupOpeners + thinkingOpeners }
+    /// True when a pre-voiced clip is ready to play instantly.
+    func hasClip(_ text: String) -> Bool { fillerCache[text] != nil }
     private var fillerCache: [String: Prepared] = [:]
     private var fillerSignature = ""
 
     /// Pre-synthesizes the short fillers in the current voice so they can play instantly.
     func warmFillers() {
         Task { @MainActor in
-            // Let startup and the first exchange go first; fillers are a nicety, real speech isn't.
-            try? await Task.sleep(for: .seconds(25))
+            // Let startup go first. Clips voiced before are loaded from disk instantly.
+            try? await Task.sleep(for: .seconds(6))
             self.warmFillersNow()
         }
     }
@@ -75,13 +85,27 @@ final class SpeechPipeline: ObservableObject {
         guard signature != fillerSignature else { return }
         fillerSignature = signature
         fillerCache = [:]
+        // Clips are kept on disk per voice, so they're ready the moment the app starts next time.
+        let dir = Paths.ensure(Paths.support.appendingPathComponent("clips/\(stableHash(signature))", isDirectory: true))
         Task { @MainActor in
-            for f in Self.fillers {
+            for f in Self.allClips {
+                let file = dir.appendingPathComponent(f.filter { $0.isLetter || $0.isNumber || $0 == " " }.replacingOccurrences(of: " ", with: "_") + ".wav")
+                if let audio = PCM.read(file) {
+                    self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
+                    continue
+                }
                 while self.isSpeaking || !self.pending.isEmpty { try? await Task.sleep(for: .seconds(2)) }
                 guard let audio = await self.voice.synthesize(f, settings: s), signature == self.fillerSignature else { return }
+                try? PCM.writeWAV(audio, to: file)
                 self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
             }
         }
+    }
+
+    private func stableHash(_ s: String) -> Int {
+        var h: UInt64 = 1469598103934665603
+        for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+        return Int(truncatingIfNeeded: h & 0x7fff_ffff_ffff)
     }
 
     /// Plays a cached filler right away (no synthesis wait). Returns false if none is ready.
@@ -109,7 +133,11 @@ final class SpeechPipeline: ObservableObject {
         // Cloned voice: voiced in short phrases so each is ready before the previous one finishes playing.
         if s.voiceEngine == .cloned, s.voiceProfile != nil, engine.voiceAvailable, case .running = engine.state {
             queued.removeLast()
-            for (i, phrase) in SentenceSplitter.phrases(text).enumerated() {
+            // Nothing playing or queued (apart from an opener clip): this starts a reply, so make its first piece short.
+            let starting = pending.allSatisfy { if case .prepared = $0 { return true }; return false } && !isStreaming
+                && Date().timeIntervalSince1970 > lastLiveEnd - 1.5
+            let pieces = starting ? SentenceSplitter.openingPhrases(text) : SentenceSplitter.phrases(text)
+            for (i, phrase) in pieces.enumerated() {
                 queued.append(phrase)
                 pending.append(.stream(phrase, s, i == 0 ? actions : []))
             }
@@ -186,6 +214,7 @@ final class SpeechPipeline: ObservableObject {
                         self.out.schedule(item.audio, atWallTime: start)
                         if self.monitorEnabled { self.monitor.schedule(item.audio, atWallTime: start) }
                         liveEnd = max(liveEnd, start + Double(item.audio.frameLength) / item.audio.format.sampleRate)
+                        self.lastLiveEnd = max(self.lastLiveEnd, liveEnd)
                         self.onSpoken?(item.text)
                         continue
                     }
@@ -209,6 +238,8 @@ final class SpeechPipeline: ObservableObject {
     /// Streams one sentence in the cloned voice. Returns the wall time when its audio finishes.
     private func playStream(_ text: String, settings s: AppSettings, gen: Int, after previousEnd: Double, actions: [String] = []) async -> Double {
         guard let profile = s.voiceProfile else { return previousEnd }
+        isStreaming = true
+        defer { isStreaming = false }
         let live = avatar.isLive
         var end = max(previousEnd, Date().timeIntervalSince1970)
         var first = true
@@ -223,8 +254,10 @@ final class SpeechPipeline: ObservableObject {
                 var chunk = raw
                 // A short opening phrase with more still coming starts a little later, giving the next phrase
                 // time to be voiced so the reply plays without a gap.
-                let opening = previousEnd < Date().timeIntervalSince1970 && first && !pending.isEmpty && raw.seconds < 2.6
-                let notBefore: Double? = opening ? Date().timeIntervalSince1970 + 1.2 + (2.6 - raw.seconds) * 0.5 : nil
+                // Not when it follows speech that just ended (e.g. an instant opener): then speed wins.
+                let nowT = Date().timeIntervalSince1970
+                let opening = previousEnd < nowT && nowT - lastLiveEnd > 6 && first && !pending.isEmpty && raw.seconds < 2.6
+                let notBefore: Double? = opening ? nowT + 0.6 + (2.6 - raw.seconds) * 0.4 : nil
                 if live, let spliced = try? await engine.liveSplice(wav: raw.wav, notBefore: notBefore) {
                     chunk = LocalEngine.VoiceChunk(wav: raw.wav, seconds: raw.seconds, startTime: spliced.start, contiguous: spliced.contiguous)
                 }
@@ -251,6 +284,7 @@ final class SpeechPipeline: ObservableObject {
                     }
                     if first2 { engine.liveGesture(actions, at: start); first2 = false }
                     end = max(end, start + chunk.seconds)
+                    lastLiveEnd = max(lastLiveEnd, end)
                 } else {
                     // Built-in face: queue the audio and move the mouth when this piece begins.
                     let startAt = max(now + out.outputLatency, end)

@@ -10,6 +10,8 @@ final class ClaudeSession: @unchecked Sendable {
         var systemPrompt: String
         var addDirs: [String] = []
         var allowedTools: [String] = []
+        /// Extra tools to hide: connectors the avatar shouldn't use, and write tools of the ones it can.
+        var disallowedTools: [String] = []
         var workingDirectory: URL = Paths.workspace
     }
 
@@ -28,6 +30,11 @@ final class ClaudeSession: @unchecked Sendable {
         let handler: (Event) -> Void
         var discard = false
         var sawPartial = false
+        var usedTool = false
+        /// After a tool call, a short text block is held until we know whether another tool call follows:
+        /// "Retry with fewer fields." between two lookups is Claude talking to itself, not to the person.
+        var held = ""
+        var holding = false
         init(_ handler: @escaping (Event) -> Void) { self.handler = handler }
     }
 
@@ -39,6 +46,10 @@ final class ClaudeSession: @unchecked Sendable {
     private var stderrTail = ""
     private(set) var sessionID: String?
     var onToolActivity: ((String) -> Void)?
+    /// The tools this session has (from Claude's init message).
+    var onInit: (([String]) -> Void)?
+    /// Text of tool results (to learn reusable facts like a Jira site id).
+    var onToolResult: ((String) -> Void)?
 
     var isRunning: Bool { process?.isRunning == true }
 
@@ -56,11 +67,13 @@ final class ClaudeSession: @unchecked Sendable {
         for d in o.addDirs { args += ["--add-dir", d] }
         if !o.allowedTools.isEmpty { args += ["--allowedTools", o.allowedTools.joined(separator: ",")] }
         // The avatar answers questions; it never changes files or runs commands.
-        args += ["--disallowedTools", "Bash,Edit,Write,MultiEdit,NotebookEdit,KillShell"]
+        args += ["--disallowedTools", (["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "KillShell"] + o.disallowedTools).joined(separator: ",")]
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = Paths.toolPATH
         env.removeValue(forKey: "ANTHROPIC_API_KEY")   // use the subscription login, never a stray API key
+        env["ENABLE_TOOL_SEARCH"] = "false"
+        env["MAX_THINKING_TOKENS"] = "0"                // a live voice reply can't wait for extended thinking            // the few allowed connector tools load up front: no extra lookup round trip
         p.environment = env
         p.currentDirectoryURL = o.workingDirectory
 
@@ -155,6 +168,13 @@ final class ClaudeSession: @unchecked Sendable {
         return out
     }
 
+    private func release(_ turn: Turn) {
+        let text = turn.held
+        turn.held = ""
+        turn.holding = false
+        if !text.isEmpty, !turn.discard { turn.handler(.text(text + " ")) }
+    }
+
     // MARK: stream-json parsing
 
     private func ingest(_ data: Data) {
@@ -174,6 +194,7 @@ final class ClaudeSession: @unchecked Sendable {
         // so this turn's output reaches the right listener.
         if type == "system", obj["subtype"] as? String == "init" {
             while turns.count > 1, turns.first?.discard == true { turns.removeFirst() }
+            if let tools = obj["tools"] as? [String] { onInit?(tools) }
         }
         guard let turn = turns.first else { return }
 
@@ -181,16 +202,31 @@ final class ClaudeSession: @unchecked Sendable {
         case "stream_event":
             guard let event = obj["event"] as? [String: Any] else { return }
             if (obj["parent_tool_use_id"] as? String) != nil { return }   // sub-agent chatter
-            if event["type"] as? String == "content_block_delta",
+            let etype = event["type"] as? String
+            let block = event["content_block"] as? [String: Any]
+            if etype == "content_block_start", block?["type"] as? String == "text", turn.usedTool {
+                // After a lookup, hold the start of the next text until we know it isn't a note before another lookup.
+                turn.holding = true
+                turn.held = ""
+            } else if etype == "content_block_delta",
                let delta = event["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
                let text = delta["text"] as? String {
                 turn.sawPartial = true
-                if !turn.discard { turn.handler(.text(text)) }
-            } else if event["type"] as? String == "content_block_start",
-                      let block = event["content_block"] as? [String: Any], block["type"] as? String == "tool_use",
-                      let name = block["name"] as? String {
+                if turn.holding {
+                    turn.held += text
+                    if turn.held.count > 90 { release(turn) }   // too long to be a note to itself: it's the answer
+                } else if !turn.discard { turn.handler(.text(text)) }
+            } else if etype == "content_block_start", block?["type"] as? String == "tool_use", let name = block?["name"] as? String {
+                if turn.holding { turn.held = ""; turn.holding = false }   // it was talking to itself: drop it
+                turn.usedTool = true
                 if !turn.discard { turn.handler(.tool(name)) }
-            } else if event["type"] as? String == "content_block_stop", turn.sawPartial {
+            } else if etype == "message_delta" {
+                let reason = (event["delta"] as? [String: Any])?["stop_reason"] as? String
+                if turn.holding, reason == "tool_use" { turn.held = ""; turn.holding = false }
+                else if turn.holding, reason != nil { release(turn) }
+            } else if etype == "message_stop" {
+                if turn.holding { release(turn) }
+            } else if etype == "content_block_stop", turn.sawPartial, !turn.holding {
                 // Separate text blocks (e.g. before and after a tool call) with a space.
                 if !turn.discard { turn.handler(.text(" ")) }
             }
@@ -201,7 +237,17 @@ final class ClaudeSession: @unchecked Sendable {
                 if block["type"] as? String == "text", let t = block["text"] as? String, !turn.discard { turn.handler(.text(t + " ")) }
                 if block["type"] as? String == "tool_use", let n = block["name"] as? String, !turn.discard { turn.handler(.tool(n)) }
             }
+        case "user":
+            if let onToolResult, let message = obj["message"] as? [String: Any], let content = message["content"] as? [[String: Any]] {
+                for block in content where block["type"] as? String == "tool_result" {
+                    if let t = block["content"] as? String { onToolResult(String(t.prefix(4000))) }
+                    else if let parts = block["content"] as? [[String: Any]] {
+                        onToolResult(parts.compactMap { $0["text"] as? String }.joined().prefix(4000).description)
+                    }
+                }
+            }
         case "result":
+            if turn.holding { release(turn) }
             turns.removeFirst()
             let isError = obj["is_error"] as? Bool ?? false
             if turn.discard { return }

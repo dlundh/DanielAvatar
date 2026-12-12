@@ -141,19 +141,72 @@ final class AppModel: ObservableObject {
     func claudeOptions(model: String, prompt: String) -> ClaudeSession.Options {
         var tools = ["Read", "Grep", "Glob", "LS", "TodoWrite"]
         if settings.allowWebSearch { tools += ["WebSearch", "WebFetch"] }
-        let servers = knowledge.usableServers
-        let allowed = servers.filter { mcpAllowed($0) }
-        tools += allowed.map(\.toolPrefix)
+        // Connector tools are allowed one by one, read-only ones only (learned from the session's own tool list),
+        // so the avatar can look things up in Jira, GitHub, Drive... but never create, edit, send or delete.
+        let known = UserDefaults.standard.stringArray(forKey: "mcpTools") ?? []
+        let readOnly = Self.readOnlyTools(known, allowedPrefixes: allowedToolPrefixes)
+        tools += readOnly
+        // Hide everything else from the model: other connectors (e.g. developer tools with hundreds of tools)
+        // slow every reply down and make Claude search for tools first; write tools aren't allowed anyway.
+        let allowedServers = Set(allowedToolPrefixes)
+        let otherServers = knowledge.mcpServers.map { $0.toolPrefix }.filter { !allowedServers.contains($0 + "__") }
+        let writeTools = known.filter { name in allowedToolPrefixes.contains(where: { name.hasPrefix($0) }) && !readOnly.contains(name) }
         return ClaudeSession.Options(executable: ClaudeSession.locateCLI(preferred: settings.claudePath) ?? "/usr/local/bin/claude",
-                                     model: model, systemPrompt: prompt, addDirs: knowledge.readableDirectories, allowedTools: tools)
+                                     model: model, systemPrompt: prompt, addDirs: knowledge.readableDirectories, allowedTools: tools,
+                                     disallowedTools: otherServers + writeTools)
     }
 
     var knowledgeSummary: String {
         let servers = knowledge.usableServers.filter { mcpAllowed($0) }.map(\.label)
-        return Persona.knowledgeSection(sources: knowledge.sources, mcpServers: servers)
+        var text = Persona.knowledgeSection(sources: knowledge.sources, mcpServers: servers)
+        // Facts learned from earlier lookups that save a round trip every time.
+        if let id = UserDefaults.standard.string(forKey: "atlassianCloudId") {
+            let site = UserDefaults.standard.string(forKey: "atlassianSite").map { " (\($0))" } ?? ""
+            text += "\nJira/Confluence: use cloudId \(id)\(site) directly; there's no need to look up accessible resources first."
+        }
+        return text
+    }
+
+    /// Picks up reusable facts from tool results (currently the Atlassian site id).
+    func learnFromToolResult(_ text: String) {
+        guard UserDefaults.standard.string(forKey: "atlassianCloudId") == nil,
+              let r = text.range(of: #""cloudId"\s*:\s*"([0-9a-f-]{36})""#, options: .regularExpression) else { return }
+        let id = String(text[r]).components(separatedBy: "\"").dropLast().last ?? ""
+        guard id.count == 36 else { return }
+        UserDefaults.standard.set(id, forKey: "atlassianCloudId")
+        if let u = text.range(of: #"https://[a-z0-9-]+\.atlassian\.net"#, options: .regularExpression) {
+            UserDefaults.standard.set(String(text[u]), forKey: "atlassianSite")
+        }
+        Diagnostics.log("Learned the Atlassian site id; future Jira lookups skip a step")
     }
 
     /// Whether the avatar may use a connector: your choice if you've set one, else knowledge connectors only.
+    /// Prefixes of connector tools the avatar may use: your chosen (or knowledge-type) connectors, including the
+    /// ones connected to your Claude account.
+    var allowedToolPrefixes: [String] {
+        let local = knowledge.usableServers.filter { mcpAllowed($0) }.map { $0.toolPrefix + "__" }
+        let account = knowledge.mcpServers.filter { $0.accountOnly && mcpAllowed($0) }.map { $0.toolPrefix + "__" }
+        return local + account
+    }
+
+    static func readOnlyTools(_ all: [String], allowedPrefixes: [String]) -> [String] {
+        let write = #"(create|update|edit|delete|remove|send|post|add|transition|write|upload|move|rename|share|trash|untrash|destructive|executewrite|comment|reply|publish|modify|batch|forward|respond|set|merge|close|assign|approve|request|invite|schedule|draft|label|archive|import|copy|fork|push|dispatch|rerun|cancel|enable|disable)"#
+        return all.filter { name in
+            guard name.hasPrefix("mcp__"), allowedPrefixes.contains(where: { name.hasPrefix($0) }) else { return false }
+            let tool = (name.components(separatedBy: "__").last ?? name).lowercased()
+            return tool.range(of: write, options: .regularExpression) == nil
+        }
+    }
+
+    /// Records the tools a session reported. Returns true if the allowed set changed (restart to apply).
+    func learnTools(_ tools: [String]) -> Bool {
+        let mcp = tools.filter { $0.hasPrefix("mcp__") }.sorted()
+        let old = UserDefaults.standard.stringArray(forKey: "mcpTools") ?? []
+        guard mcp != old else { return false }
+        UserDefaults.standard.set(mcp, forKey: "mcpTools")
+        return Self.readOnlyTools(mcp, allowedPrefixes: allowedToolPrefixes) != Self.readOnlyTools(old, allowedPrefixes: allowedToolPrefixes)
+    }
+
     func mcpAllowed(_ s: KnowledgeManager.MCPServer) -> Bool {
         if settings.enabledMCPServers.isEmpty { return s.isKnowledgeSource }
         return settings.enabledMCPServers.contains(s.name)

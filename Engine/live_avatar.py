@@ -113,6 +113,9 @@ class LiveAvatar:
         self.sock_path = sock_path
         self.jpeg_quality = jpeg_quality
         self.lock = threading.Lock()
+        # Held while motion is generated and turned into keypoints; speech arriving may roll motion back.
+        self.motion_lock = threading.RLock()
+        self.committed = -1      # last frame whose motion has been handed to the renderer (can't change)
         self.running = False
         self.throttle = False   # set while the voice model is generating, to give it the GPU
         self.paused = False     # nobody is watching (app hidden, no meeting): render nothing
@@ -222,11 +225,15 @@ class LiveAvatar:
         """Splices speech into the timeline right after anything already scheduled (sample-exact, so
         streamed chunks join without gaps), or as soon as possible if nothing is. Returns the wall-clock
         time its first sample is due and whether it directly continues the previous chunk."""
-        with self.lock:
-            earliest = (self.n_motion + 1) * HOP25
+        with self.motion_lock, self.lock:
+            # As soon as possible: just after the frames already handed to the renderer. Motion generated
+            # beyond that (idle motion) is regenerated with the new audio, so a reply doesn't wait for it.
+            cut = max(self.committed + 3, self.playhead() + MIN_LEAD)
+            earliest = cut * HOP25
             if not_before:
                 earliest = max(earliest, int((not_before - self.t0) * SR))
             start = max(earliest, self.speech_end_sample)
+            self._rollback(start // HOP25)
             contiguous = start == self.speech_end_sample and start > 0
             end = start + len(wav)
             self._ensure_audio(int(np.ceil(end / HOP25)) + SEQ)
@@ -239,6 +246,18 @@ class LiveAvatar:
                 self._add_blink(self.speech_end + int(self.rng.integers(-3, 4)))
             return {"start_time": self.t0 + start / SR, "start_frame": start // HOP25,
                     "frames": int(np.ceil(len(wav) / HOP25)), "contiguous": contiguous}
+
+    def _rollback(self, frame):
+        """Drops generated motion from `frame` on so it's regenerated with the audio now there (call with both
+        locks held). Keeps the online model's state consistent with the shortened buffer."""
+        if self.res is None:
+            return
+        keep = frame - self.res_base
+        overlap = SEQ - STEP
+        if keep >= self.res.shape[1] or keep <= overlap + 1:
+            return
+        self.res = self.res[:, :keep].copy()
+        self.a2m.kp_cond = self.res[:, keep - overlap - 1].copy()
 
     def cancel_speech(self):
         """Silences everything not yet turned into motion (used when the person interrupts)."""
@@ -496,43 +515,54 @@ class LiveAvatar:
                     stride += 1   # idle motion is slow: render even fewer frames, still evenly spaced
                 stride += self.economy   # the app asks for this when the Mac can't keep up
                 # Keep motion only as far ahead as rendering needs: new speech is spliced in after it, so a
-                # long lead would delay the start of every reply.
-                while self.n_motion < max(p + MIN_LEAD, self.last_rendered + 1) + batch * stride + FINAL_LAG:
-                    self._step_motion()
-                final_limit = self.n_motion - FINAL_LAG
-                first = max(self.last_rendered + stride, p + MIN_LEAD)
-                if first % stride:
-                    first += stride - first % stride
-                # Blinks are rendered frame by frame (a blink blended between two frames looks like a fade).
-                lo = max(self.last_rendered + 1, p + MIN_LEAD)
-                with self.lock:
-                    dense = self._blink_frames(lo, first + batch * stride + 1)
-                ids = []
-                k = min([first] + sorted(dense)[:1])
-                while len(ids) < batch:
-                    if k in dense or (k >= first and k % stride == 0):
-                        ids.append(k)
-                    k += 1
-                if first > p + RENDER_LEAD or ids[-1] >= final_limit:
+                # long lead would delay the start of every reply. While idle (or in economy) frames are sparse, so
+                # render them two at a time and keep less smoothing tail: that keeps the lead under a second.
+                self.motion_lock.acquire()
+                try:
+                    b = batch if stride <= 2 else 2
+                    lag = FINAL_LAG if speaking_soon else 4
+                    while self.n_motion < max(p + MIN_LEAD, self.last_rendered + 1) + b * stride + lag:
+                        self._step_motion()
+                    final_limit = self.n_motion - lag
+                    first = max(self.last_rendered + stride, p + MIN_LEAD)
+                    if first % stride:
+                        first += stride - first % stride
+                    # Blinks are rendered frame by frame (a blink blended between two frames looks like a fade).
+                    lo = max(self.last_rendered + 1, p + MIN_LEAD)
+                    with self.lock:
+                        dense = self._blink_frames(lo, first + b * stride + 1)
+                    ids = []
+                    k = min([first] + sorted(dense)[:1])
+                    while len(ids) < b:
+                        if k in dense or (k >= first and k % stride == 0):
+                            ids.append(k)
+                        k += 1
+                    if first > p + RENDER_LEAD or ids[-1] >= final_limit:
+                        ids = None
+                    if ids is not None:
+                        skipped = first - (self.last_rendered + 1)
+                        if skipped > 0 and self.last_rendered >= 0:
+                            self.stats["skipped"] += skipped
+                        t = time.perf_counter()
+                        kp = []
+                        prev = self.last_rendered
+                        for k in ids:
+                            ctl = self._pose_for(k)
+                            for key, v in self._behaviour_for(k, max(1, k - prev)).items():
+                                ctl[key] = ctl[key] + v if key.startswith("delta_") and key in ctl else v
+                            prev = k
+                            with self.lock:
+                                step = self._blink_step(k)
+                            if self.ms.delta_eye_arr is not None:
+                                self.ms.delta_eye_idx_list = [step]   # drive the blink by frame, not by render call
+                                self.ms.idx = 0
+                            kp.append(self.ms(x_s, self._motion_at(k), **ctl))
+                        self.committed = ids[-1]
+                finally:
+                    self.motion_lock.release()
+                if ids is None:
                     time.sleep(0.004)
                     continue
-                skipped = first - (self.last_rendered + 1)
-                if skipped > 0 and self.last_rendered >= 0:
-                    self.stats["skipped"] += skipped
-                t = time.perf_counter()
-                kp = []
-                prev = self.last_rendered
-                for k in ids:
-                    ctl = self._pose_for(k)
-                    for key, v in self._behaviour_for(k, max(1, k - prev)).items():
-                        ctl[key] = ctl[key] + v if key.startswith("delta_") and key in ctl else v
-                    prev = k
-                    with self.lock:
-                        step = self._blink_step(k)
-                    if self.ms.delta_eye_arr is not None:
-                        self.ms.delta_eye_idx_list = [step]   # drive the blink by frame, not by render call
-                        self.ms.idx = 0
-                    kp.append(self.ms(x_s, self._motion_at(k), **ctl))
                 imgs = self.render([f_s0] * len(ids), np.concatenate([k[0] for k in kp]).astype(np.float32),
                                    np.concatenate([k[1] for k in kp]).astype(np.float32))
                 dt = (time.perf_counter() - t) * 1000 / len(ids)
