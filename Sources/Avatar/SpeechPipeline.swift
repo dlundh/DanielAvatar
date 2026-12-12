@@ -83,20 +83,7 @@ final class SpeechPipeline: ObservableObject {
         queued.append(text)
         let job = Task<Prepared?, Never> { @MainActor in
             guard let audio = await self.voice.synthesize(text, settings: s), gen == self.generation else { return nil }
-            var frames: [CIImage]?
-            var fps = 25.0
-            if s.renderer == .neural, self.engine.avatarLoaded {
-                let wav = Paths.temporaryFile("wav")
-                if (try? PCM.writeWAV(audio, to: wav, sampleRate: 16_000)) != nil,
-                   let clip = try? await self.engine.render(wav: wav),
-                   let decoded = await ClipDecoder.frames(of: clip) {
-                    frames = decoded.frames
-                    fps = decoded.fps
-                    try? FileManager.default.removeItem(at: clip)
-                }
-                try? FileManager.default.removeItem(at: wav)
-            }
-            return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: frames, fps: fps)
+            return Prepared(text: text, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
         }
         pending.append(job)
         pump()
@@ -113,6 +100,7 @@ final class SpeechPipeline: ObservableObject {
         primary.stop()
         monitor.stop()
         avatar.stopSpeaking()
+        if avatar.isLive { engine.liveCancel() }
         setSpeaking(false)
         nowSaying = ""
     }
@@ -126,12 +114,36 @@ final class SpeechPipeline: ObservableObject {
         guard player == nil else { return }
         let gen = generation
         player = Task { @MainActor in
-            while !self.pending.isEmpty, gen == self.generation {
+            var liveEnd = 0.0   // when the last sentence scheduled on the live stream finishes
+            while gen == self.generation {
+                if self.pending.isEmpty {
+                    // Live mode schedules ahead; stay "speaking" until the scheduled audio has played.
+                    if Date().timeIntervalSince1970 < liveEnd { try? await Task.sleep(for: .milliseconds(40)); continue }
+                    break
+                }
                 let job = self.pending.removeFirst()
                 guard let item = await job.value, gen == self.generation else { continue }
                 if !self.queued.isEmpty { self.queued.removeFirst() }
                 self.nowSaying = item.text
                 self.setSpeaking(true)
+                if self.avatar.isLive {
+                    // The face is driven by the audio inside the engine: splice the sentence into the live
+                    // stream, then play the audio at exactly the time its frames are due.
+                    let wav = Paths.temporaryFile("wav")
+                    var start: Double?
+                    if (try? PCM.writeWAV(item.audio, to: wav, sampleRate: 16_000)) != nil {
+                        start = try? await self.engine.liveSpeak(wav: wav)
+                    }
+                    try? FileManager.default.removeItem(at: wav)
+                    guard gen == self.generation else { return }
+                    if let start {
+                        self.primary.schedule(item.audio, atWallTime: start)
+                        if self.monitorEnabled { self.monitor.schedule(item.audio, atWallTime: start) }
+                        liveEnd = max(liveEnd, start + Double(item.audio.frameLength) / item.audio.format.sampleRate)
+                        self.onSpoken?(item.text)
+                        continue
+                    }
+                }
                 let latency = self.primary.outputLatency
                 self.avatar.begin(envelope: item.envelope, frames: item.frames, clipFPS: item.fps, delay: latency)
                 if self.monitorEnabled { self.monitor.enqueue(item.audio) }

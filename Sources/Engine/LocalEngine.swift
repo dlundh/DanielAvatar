@@ -142,6 +142,34 @@ final class LocalEngine: ObservableObject {
         return URL(fileURLWithPath: path)
     }
 
+    // MARK: live talking head
+
+    func liveStart(photo: String, restart: Bool) async throws -> LiveStream.Info {
+        let sock = Paths.support.appendingPathComponent("live.sock").path
+        let r = try await post("/live/start", ["photo": photo, "socket": sock, "head_motion": 1.0, "restart": restart], timeout: 120)
+        guard let t0 = r["t0"] as? Double, let base = r["base"] as? String, let m = r["M"] as? [[Double]] else {
+            throw EngineError.message(r["error"] as? String ?? "live avatar didn't start")
+        }
+        avatarLoaded = true
+        return LiveStream.Info(t0: t0, fps: r["fps"] as? Double ?? 25, socketPath: sock, basePath: base, M: m)
+    }
+
+    /// Splices speech into the live stream; returns the wall-clock time its first sample is due.
+    func liveSpeak(wav: URL) async throws -> Double {
+        let r = try await post("/live/speak", ["wav": wav.path], timeout: 10)
+        guard let t = r["start_time"] as? Double else { throw EngineError.message(r["error"] as? String ?? "no start time") }
+        return t
+    }
+
+    func liveCancel() { Task { _ = try? await post("/live/cancel", [:], timeout: 3) } }
+
+    func liveStop() async {
+        avatarLoaded = false
+        _ = try? await post("/live/stop", [:], timeout: 5)
+    }
+
+    func liveStatus() async -> [String: Any] { (try? await post("/live/status", [:], timeout: 2)) ?? [:] }
+
     enum EngineError: LocalizedError {
         case message(String)
         var errorDescription: String? { if case .message(let m) = self { return m }; return nil }

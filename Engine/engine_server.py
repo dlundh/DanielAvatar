@@ -11,12 +11,15 @@ Nothing leaves the machine. Only the app talks to it (it binds to localhost and 
 """
 import json
 import os
+sys_path_dir = os.path.dirname(os.path.abspath(__file__))
 import sys
 import threading
 import time
 import traceback
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+sys.path.insert(0, sys_path_dir)
 
 TOKEN = os.environ.get("DA_ENGINE_TOKEN", "")
 LOCK = threading.Lock()
@@ -120,7 +123,74 @@ def health(_body=None):
     }
 
 
+LIVE = {"avatar": None, "lock": threading.Lock()}
+
+
+def _read_wav16k(path):
+    import numpy as np
+    with wave.open(path, "rb") as w:
+        sr, n, ch, width = w.getframerate(), w.getnframes(), w.getnchannels(), w.getsampwidth()
+        raw = w.readframes(n)
+    if width != 2:
+        raise ValueError("expected 16-bit wav")
+    data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    if ch > 1:
+        data = data.reshape(-1, ch).mean(axis=1)
+    if sr != 16000:
+        import librosa
+        data = librosa.resample(data, orig_sr=sr, target_sr=16000)
+    return data
+
+
+def live_start(body):
+    from live_avatar import LiveAvatar
+    with LIVE["lock"]:
+        cur = LIVE["avatar"]
+        if cur is not None and cur.running and not body.get("restart") and body.get("photo") == getattr(cur, "photo", None):
+            return cur.info_dict()
+        if cur is not None:
+            cur.stop()
+        av = LiveAvatar(body["photo"], body["socket"], head_motion=float(body.get("head_motion", 1.0)))
+        av.photo = body["photo"]
+        av.write_base(os.path.join(os.path.dirname(body["socket"]), "live_base.jpg"))
+        av.start()
+        LIVE["avatar"] = av
+        return av.info_dict()
+
+
+def live_speak(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        raise RuntimeError("live avatar not started")
+    return av.add_speech(_read_wav16k(body["wav"]))
+
+
+def live_cancel(_body):
+    av = LIVE["avatar"]
+    if av is not None:
+        av.cancel_speech()
+    return {"ok": True}
+
+
+def live_status(_body=None):
+    av = LIVE["avatar"]
+    return av.info_dict() if av is not None and av.running else {"running": False}
+
+
+def live_stop(_body):
+    av = LIVE["avatar"]
+    if av is not None:
+        av.stop()
+    LIVE["avatar"] = None
+    return {"ok": True}
+
+
 ROUTES = {
+    "/live/start": live_start,
+    "/live/speak": live_speak,
+    "/live/cancel": live_cancel,
+    "/live/status": live_status,
+    "/live/stop": live_stop,
     "/health": health,
     "/voice/say": voice_say,
     "/avatar/load": avatar_load,
@@ -149,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if route is health:
                 return self._reply(200, health())
+            if self.path.startswith("/live/"):
+                return self._reply(200, route(body))   # the live stream has its own locking
             with LOCK:
                 return self._reply(200, route(body))
         except Exception as exc:

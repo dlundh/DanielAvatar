@@ -128,6 +128,19 @@ final class AudioOut {
         player.scheduleBuffer(buf, completionHandler: nil)
     }
 
+    /// Schedules a buffer to be heard at wall-clock time `wallTime` (Unix seconds), compensating for device latency.
+    func schedule(_ buffer: AVAudioPCMBuffer, atWallTime wallTime: Double) {
+        guard let buf = PCM.convert(buffer), (try? start()) != nil else { return }
+        if !player.isPlaying { player.play() }
+        let delta = wallTime - Date().timeIntervalSince1970 - outputLatency
+        if delta <= 0.005 {
+            player.scheduleBuffer(buf, completionHandler: nil)
+        } else {
+            let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: delta)
+            player.scheduleBuffer(buf, at: AVAudioTime(hostTime: host), options: [], completionHandler: nil)
+        }
+    }
+
     func stop() { player.stop() }
 
     /// Seconds of audio the device adds before the listener hears it.

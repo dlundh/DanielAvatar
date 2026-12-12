@@ -21,7 +21,7 @@ struct AvatarVoiceView: View {
                     VStack(alignment: .leading, spacing: 10) {
                         Button { pickingPhoto = true } label: { Label("Or choose a photo…", systemImage: "photo") }
                         if !app.settings.portraitVideoPath.isEmpty {
-                            Text("Using your Face Lab video for the neural avatar ✓").font(.caption).foregroundStyle(.secondary)
+                            Text("Using your best Face Lab frame ✓").font(.caption).foregroundStyle(.secondary)
                         }
                         Text(app.settings.portraitPath.isEmpty ? "Use a well-lit, front-facing photo with your mouth closed." :
                                 (app.faceFound ? "Face found ✓" : "No face found — try a clearer, front-facing photo."))
@@ -33,7 +33,7 @@ struct AvatarVoiceView: View {
                         }
                         Picker("Animation", selection: $app.settings.renderer) {
                             Text("Built-in (instant, no download)").tag(AppSettings.RendererKind.puppet)
-                            Text("Neural talking head (realistic)").tag(AppSettings.RendererKind.neural)
+                            Text("Live realistic avatar (local AI)").tag(AppSettings.RendererKind.neural)
                         }
                         if app.settings.renderer == .neural, !app.neuralStatus.isEmpty {
                             Text(app.neuralStatus).font(.caption).foregroundStyle(.secondary)

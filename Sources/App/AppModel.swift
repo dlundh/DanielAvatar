@@ -127,7 +127,7 @@ final class AppModel: ObservableObject {
         settings.portraitPath = dest.path
         settings.portraitVideoPath = ""
         loadPortrait()
-        if settings.renderer == .neural { Task { await prepareNeural() } }
+        if settings.renderer == .neural { Task { await prepareNeural(restart: true) } }
     }
 
     /// Uses the Face Lab's results: the best still drives the built-in avatar, the best clip the neural one.
@@ -135,7 +135,7 @@ final class AppModel: ObservableObject {
         settings.portraitPath = r.bestStill
         settings.portraitVideoPath = r.clip ?? ""
         loadPortrait()
-        if settings.renderer == .neural { Task { await prepareNeural() } }
+        if settings.renderer == .neural { Task { await prepareNeural(restart: true) } }
     }
 
     func loadPortrait() {
@@ -145,31 +145,36 @@ final class AppModel: ObservableObject {
         faceFound = avatar.setPortrait(cg, background: settings.background)
     }
 
-    /// Loads the portrait into the neural talking-head model and renders an idle loop.
-    func prepareNeural() async {
-        guard !settings.portraitPath.isEmpty else { neuralStatus = "Choose a photo first."; return }
+    /// Starts the live neural talking head: one continuous stream from your best Face Lab still (or photo),
+    /// with natural idle motion between sentences and speech spliced in as it's spoken.
+    func prepareNeural(restart: Bool = false) async {
+        guard !settings.portraitPath.isEmpty else { neuralStatus = "Choose a photo or record a Face Lab session first."; return }
         guard await engine.ensureRunning(), engine.avatarAvailable else {
-            neuralStatus = "Install the neural avatar in Avatar & Voice to use it."
+            neuralStatus = "Install the local AI engine below to use the realistic avatar."
             return
         }
-        neuralStatus = "Loading your photo into the neural model…"
+        neuralStatus = "Starting the live avatar…"
         do {
-            let source = !settings.portraitVideoPath.isEmpty && FileManager.default.fileExists(atPath: settings.portraitVideoPath)
-                ? settings.portraitVideoPath : settings.portraitPath
-            try await engine.loadAvatar(photo: source)
-            neuralStatus = "Rendering an idle loop…"
-            let silence = PCM.buffer(from: [Float](repeating: 0, count: 16_000 * 4), sampleRate: 16_000)!
-            let wav = Paths.avatar.appendingPathComponent("idle.wav")
-            try PCM.writeWAV(silence, to: wav, sampleRate: 16_000)
-            let clip = try await engine.render(wav: wav, headMotion: 0.8)
-            if let decoded = await ClipDecoder.frames(of: clip) {
-                // Play forward then backward so the loop is seamless.
-                avatar.setIdleClip(decoded.frames + decoded.frames.reversed(), fps: decoded.fps)
+            let info = try await engine.liveStart(photo: settings.portraitPath, restart: restart)
+            guard let stream = LiveStream(info: info) else { neuralStatus = "Couldn't open the live stream."; return }
+            avatar.setLive(stream)
+            neuralStatus = "Live avatar running."
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(6))
+                let st = await self.engine.liveStatus()
+                if let ms = st["ms_per_frame"] as? Double, ms > 0 {
+                    self.neuralStatus = "Live avatar running · \(Int(1000 / ms)) rendered fps, smoothed to 25"
+                }
             }
-            neuralStatus = "Neural avatar ready."
         } catch {
-            neuralStatus = "Neural avatar: \(error.localizedDescription)"
+            neuralStatus = "Live avatar: \(error.localizedDescription)"
         }
+    }
+
+    func stopNeural() {
+        avatar.setLive(nil)
+        Task { await engine.liveStop() }
+        neuralStatus = ""
     }
 
     private func settingsChanged(from old: AppSettings) {
@@ -181,7 +186,7 @@ final class AppModel: ObservableObject {
         if old.background != settings.background { loadPortrait() }
         if old.ownerName != settings.ownerName { avatar.setInitials(from: settings.ownerName) }
         if old.renderer != settings.renderer {
-            if settings.renderer == .neural { Task { await prepareNeural() } } else { avatar.setIdleClip(nil, fps: 25) }
+            if settings.renderer == .neural { Task { await prepareNeural() } } else { stopNeural() }
         }
         if old.icsFeeds != settings.icsFeeds { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
     }

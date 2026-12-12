@@ -38,6 +38,17 @@ final class AvatarEngine: @unchecked Sendable {
     private var placeholderBackground: CIImage?
     private var placeholderDisc: CIImage?
     private var level: CGFloat = 0
+    private var live: LiveStream?
+
+    /// When set, frames come from the live neural talking-head stream.
+    func setLive(_ stream: LiveStream?) {
+        lock.lock()
+        live?.stop()
+        live = stream
+        lock.unlock()
+    }
+
+    var isLive: Bool { lock.lock(); defer { lock.unlock() }; return live != nil }
 
     /// Called on the render queue with each finished frame.
     var frameSinks: [(CVPixelBuffer) -> Void] = []
@@ -123,11 +134,14 @@ final class AvatarEngine: @unchecked Sendable {
         let currentMode = mode, pass = passthroughFrame
         let badgeImage = badge
         let portraitSet = hasPortrait
+        let liveStream = live
         lock.unlock()
 
         var subject: CIImage?
         if currentMode == .passthrough, let pass {
             subject = pass
+        } else if let liveStream, liveStream.hasFrames {
+            subject = liveStream.image(at: Date().timeIntervalSince1970)
         } else {
             let t = now - t0
             var mouth: Float = 0
