@@ -24,6 +24,11 @@ final class KnowledgeManager: ObservableObject {
         let needsAuth: Bool
         /// Connectors from your claude.ai account only load in interactive Claude sessions, not for the avatar.
         var accountOnly: Bool { name.hasPrefix("claude.ai ") }
+        /// Knowledge connectors are allowed by default; other tool servers (debuggers, automation…) are opt-in.
+        var isKnowledgeSource: Bool {
+            name.range(of: #"(atlassian|jira|confluence|github|gitlab|bitbucket|notion|linear|slack|drive|docs|sharepoint|microsoft|outlook|figma|asana|clickup|monday)"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+        }
         /// The prefix Claude Code gives this server's tools (non-alphanumerics become "_").
         var toolPrefix: String { "mcp__" + name.map { $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" ? String($0) : "_" }.joined() }
         var label: String {
@@ -44,9 +49,9 @@ final class KnowledgeManager: ObservableObject {
         Preset(name: "atlassian", label: "Jira & Confluence (Atlassian)",
                args: ["mcp", "add", "--scope", "user", "--transport", "http", "atlassian", "https://mcp.atlassian.com/v1/mcp"],
                help: "Atlassian's official remote server. Sign in when Claude asks (run /mcp once in Terminal)."),
-        Preset(name: "github", label: "GitHub",
-               args: ["mcp", "add", "--scope", "user", "--transport", "http", "github", "https://api.githubcopilot.com/mcp/"],
-               help: "GitHub's official remote server: issues, pull requests and code search across your repos."),
+        Preset(name: "github", label: "GitHub (read-only, uses your gh login)",
+               args: [],
+               help: "GitHub's official MCP server, read-only: repos, files, issues, pull requests and Actions. Uses your existing `gh` sign-in."),
         Preset(name: "notion", label: "Notion",
                args: ["mcp", "add", "--scope", "user", "--transport", "http", "notion", "https://mcp.notion.com/mcp"],
                help: "Notion pages and databases."),
@@ -149,7 +154,7 @@ final class KnowledgeManager: ObservableObject {
 
     func refreshMCP() async {
         guard let claude = claudePath() else { mcpServers = []; return }
-        let r = await Shell.run(claude, ["mcp", "list"])
+        let r = await Shell.run(claude, ["mcp", "list"], cwd: Paths.workspace)
         var list: [MCPServer] = []
         for line in r.output.split(whereSeparator: \.isNewline) {
             let s = String(line)
@@ -158,7 +163,9 @@ final class KnowledgeManager: ObservableObject {
             let name = String(s[..<sep.lowerBound]).trimmingCharacters(in: .whitespaces)
             let detail = String(s[sep.upperBound...]).trimmingCharacters(in: .whitespaces)
             guard !name.isEmpty, !detail.isEmpty else { continue }
-            let connected = (detail.contains("✓") || detail.contains("✔")) || (detail.localizedCaseInsensitiveContains("connected") && !detail.localizedCaseInsensitiveContains("not"))
+            // Local (stdio) servers show "Not checked" outside a trusted folder; they start fine for the avatar.
+            let notChecked = detail.localizedCaseInsensitiveContains("not checked")
+            let connected = notChecked || (detail.contains("✓") || detail.contains("✔")) || (detail.localizedCaseInsensitiveContains("connected") && !detail.localizedCaseInsensitiveContains("not"))
             let needsAuth = detail.localizedCaseInsensitiveContains("needs authentication")
             if detail.localizedCaseInsensitiveContains("not configured") { continue }
             list.append(MCPServer(name: name, detail: detail, connected: connected, needsAuth: needsAuth))
@@ -170,9 +177,37 @@ final class KnowledgeManager: ObservableObject {
 
     func addPreset(_ p: Preset) async {
         guard let claude = claudePath() else { status = "Claude CLI not found."; return }
+        if p.name == "github" { await addGitHub(claude: claude); return }
         status = "Adding \(p.label)…"
         let r = await Shell.run(claude, p.args)
         status = r.status == 0 ? "\(p.label) added. If it needs sign-in, use “Sign in to connectors”." : "Couldn't add: \(r.output.suffix(300))"
+        await refreshMCP()
+    }
+
+    /// GitHub: installs GitHub's MCP server (Homebrew) and registers it read-only. A small launcher asks `gh` for the
+    /// token each time it starts, so the token is never stored in Claude's config.
+    private func addGitHub(claude: String) async {
+        busy = true
+        defer { busy = false }
+        guard let gh = Shell.which("gh"), await Shell.run(gh, ["auth", "status"]).status == 0 else {
+            status = "Sign in to GitHub first: run `gh auth login` in Terminal (brew install gh if needed)."
+            return
+        }
+        if Shell.which("github-mcp-server") == nil {
+            guard let brew = Shell.which("brew") else { status = "Install Homebrew first (brew.sh)."; return }
+            status = "Installing GitHub's MCP server…"
+            let r = await Shell.run(brew, ["install", "github-mcp-server"])
+            guard r.status == 0 else { status = "Couldn't install github-mcp-server: \(r.output.suffix(200))"; return }
+        }
+        guard let bundled = Bundle.main.url(forResource: "github-mcp", withExtension: "sh", subdirectory: "Engine") else { return }
+        let dir = Paths.ensure(Paths.support.appendingPathComponent("bin", isDirectory: true))
+        let launcher = dir.appendingPathComponent("github-mcp.sh")
+        try? FileManager.default.removeItem(at: launcher)
+        try? FileManager.default.copyItem(at: bundled, to: launcher)
+        _ = await Shell.run("/bin/chmod", ["+x", launcher.path])
+        _ = await Shell.run(claude, ["mcp", "remove", "github", "--scope", "user"])
+        let r = await Shell.run(claude, ["mcp", "add", "--scope", "user", "github", "--", launcher.path])
+        status = r.status == 0 ? "GitHub added (read-only)." : "Couldn't add GitHub: \(r.output.suffix(300))"
         await refreshMCP()
     }
 

@@ -13,7 +13,7 @@ It's built to cost nothing beyond what you already pay for. The thinking runs th
 | **Voice Lab** | You record or import about a minute of your voice. It measures pitch, pace, pauses and loudness, picks the cleanest 10–15 s, and clones your voice locally. |
 | **Meetings** | It reads every calendar in macOS Calendar plus private ICS feeds, finds Teams, Zoom and Meet links, and joins at start time. It presses *Join* for you, listens to the call, and decides when to speak. |
 | **Live Console** | Shows the meeting window, the avatar's outgoing video and a running transcript. From here you can add private notes, *Correct now*, *Say exactly this*, approve replies before they're spoken, or **Take over**, which sends your real camera and mic through. |
-| **Knowledge** | You add folders, documents and Git repos. They're indexed on-device (semantic plus keyword search), and Claude can also read them directly. Jira, Confluence, GitHub, Notion and Linear come in as MCP connectors. |
+| **Knowledge** | You add folders, documents and Git repos. They're indexed on-device (semantic plus keyword search), and Claude can also read them directly. Jira, Confluence, GitHub (read-only, via your `gh` login), Notion and Linear come in as MCP connectors. |
 | **Disclosure** | A per-meeting setting. When on, the avatar speaks a short "I'm Daniel's AI assistant" line and shows an *AI stand-in* badge on the video. |
 
 ## How it works

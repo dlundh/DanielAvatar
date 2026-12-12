@@ -47,11 +47,12 @@ struct KnowledgeView: View {
                         }
                         Spacer()
                         Toggle("Avatar may use", isOn: Binding(
-                            get: { app.settings.enabledMCPServers.isEmpty || app.settings.enabledMCPServers.contains(s.name) },
+                            get: { app.mcpAllowed(s) },
                             set: { on in
-                                var set = app.settings.enabledMCPServers.isEmpty ? knowledge.mcpServers.map(\.name) : app.settings.enabledMCPServers
+                                var set = app.settings.enabledMCPServers.isEmpty ? knowledge.mcpServers.filter { app.mcpAllowed($0) }.map(\.name) : app.settings.enabledMCPServers
                                 if on { if !set.contains(s.name) { set.append(s.name) } } else { set.removeAll { $0 == s.name } }
                                 app.settings.enabledMCPServers = set
+                                app.talk.restartQuietly()
                             })).toggleStyle(.switch).controlSize(.small)
                     }
                 }

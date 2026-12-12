@@ -40,7 +40,7 @@ final class AppModel: ObservableObject {
         knowledge.store.batchEmbed = { texts in await eng.embed(texts) }
         knowledge.claudePath = { [unowned self] in ClaudeSession.locateCLI(preferred: self.settings.claudePath) }
         knowledge.onConnectorsChanged = { [unowned self] in
-            Diagnostics.log("Connectors for the avatar: \(self.knowledge.usableServers.map(\.name))")
+            Diagnostics.log("Connectors for the avatar: \(self.knowledge.usableServers.filter { self.mcpAllowed($0) }.map(\.name))")
             self.talk.restartQuietly()
         }
         if let data = try? Data(contentsOf: autoJoinFile), let saved = try? JSONDecoder().decode(AutoJoinState.self, from: data) {
@@ -101,15 +101,21 @@ final class AppModel: ObservableObject {
         var tools = ["Read", "Grep", "Glob", "LS", "TodoWrite"]
         if settings.allowWebSearch { tools += ["WebSearch", "WebFetch"] }
         let servers = knowledge.usableServers
-        let allowed = settings.enabledMCPServers.isEmpty ? servers : servers.filter { settings.enabledMCPServers.contains($0.name) }
+        let allowed = servers.filter { mcpAllowed($0) }
         tools += allowed.map(\.toolPrefix)
         return ClaudeSession.Options(executable: ClaudeSession.locateCLI(preferred: settings.claudePath) ?? "/usr/local/bin/claude",
                                      model: model, systemPrompt: prompt, addDirs: knowledge.readableDirectories, allowedTools: tools)
     }
 
     var knowledgeSummary: String {
-        let servers = knowledge.usableServers.filter { settings.enabledMCPServers.isEmpty || settings.enabledMCPServers.contains($0.name) }.map(\.label)
+        let servers = knowledge.usableServers.filter { mcpAllowed($0) }.map(\.label)
         return Persona.knowledgeSection(sources: knowledge.sources, mcpServers: servers)
+    }
+
+    /// Whether the avatar may use a connector: your choice if you've set one, else knowledge connectors only.
+    func mcpAllowed(_ s: KnowledgeManager.MCPServer) -> Bool {
+        if settings.enabledMCPServers.isEmpty { return s.isKnowledgeSource }
+        return settings.enabledMCPServers.contains(s.name)
     }
 
     static func describeTool(_ name: String) -> String {
