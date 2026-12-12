@@ -10,6 +10,8 @@ final class SpeechListener: ObservableObject {
     @Published var lastError: String?
 
     var onUtterance: ((String) -> Void)?
+    /// Called as words are recognized, before the speaker pauses (used to detect interruptions).
+    var onPartial: ((String) -> Void)?
     /// While true, audio is ignored (the avatar is talking in talk mode).
     var muted = false { didSet { if muted { resetUtterance() } } }
     /// How long a pause ends an utterance.
@@ -108,6 +110,7 @@ final class SpeechListener: ObservableObject {
                 if let text, text != self.partial {
                     self.partial = text
                     self.lastChange = Date()
+                    self.onPartial?(text)
                 }
                 if isFinal { self.finishUtterance() }
                 else if error != nil, self.isListening { self.finishUtterance() }
@@ -131,6 +134,9 @@ final class SpeechListener: ObservableObject {
         if isListening { newRequest() }
         if !text.isEmpty { onUtterance?(text) }
     }
+
+    /// Drops whatever has been heard so far in the current utterance.
+    func discardCurrent() { resetUtterance() }
 
     private func resetUtterance() {
         partial = ""

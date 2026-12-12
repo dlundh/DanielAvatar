@@ -101,16 +101,37 @@ final class VoiceSynth: ObservableObject {
 /// Splits streaming text into speakable sentences.
 struct SentenceSplitter {
     private var pending = ""
+    /// Lets the very first chunk end at a comma so speech starts sooner.
+    var eager = true
+    private var emitted = false
 
     mutating func push(_ delta: String) -> [String] {
         pending += delta
         var out: [String] = []
+        if eager, !emitted, let r = firstClauseBoundary() {
+            let clause = Self.clean(String(pending[..<r]))
+            pending = String(pending[r...])
+            if !clause.isEmpty { out.append(clause); emitted = true }
+        }
         while let r = nextBoundary() {
             let sentence = String(pending[..<r]).trimmingCharacters(in: .whitespacesAndNewlines)
             pending = String(pending[r...])
             if !sentence.isEmpty { out.append(Self.clean(sentence)) }
         }
+        if !out.isEmpty { emitted = true }
         return out.filter { !$0.isEmpty }
+    }
+
+    private func firstClauseBoundary() -> String.Index? {
+        guard pending.count >= 28 else { return nil }
+        var i = pending.index(pending.startIndex, offsetBy: 24)
+        while i < pending.endIndex {
+            let ch = pending[i]
+            let next = pending.index(after: i)
+            if ",;:—".contains(ch), next < pending.endIndex, pending[next].isWhitespace { return next }
+            i = next
+        }
+        return nil
     }
 
     mutating func flush() -> String? {

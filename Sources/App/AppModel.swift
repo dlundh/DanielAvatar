@@ -44,10 +44,6 @@ final class AppModel: ObservableObject {
         avatar.setInitials(from: settings.ownerName)
         loadPortrait()
         avatar.start()
-        pipeline.onSpeakingChanged = { [weak self] speaking in
-            guard let self, !self.meetingAgent.isActive else { return }
-            self.listener.muted = speaking   // half-duplex in talk mode so it doesn't hear itself
-        }
     }
 
     func onLaunch() async {
@@ -59,6 +55,8 @@ final class AppModel: ObservableObject {
             await engine.start()
             if settings.renderer == .neural { await prepareNeural() }
         }
+        talk.prewarm()
+        pipeline.warmFillers()
         scheduler = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkAutoJoin() }
         }
@@ -167,6 +165,11 @@ final class AppModel: ObservableObject {
     }
 
     private func settingsChanged(from old: AppSettings) {
+        if old.voiceEngine != settings.voiceEngine || old.systemVoiceID != settings.systemVoiceID || old.speechRate != settings.speechRate
+            || old.voiceProfile != settings.voiceProfile || old.cloneSpeed != settings.cloneSpeed { pipeline.warmFillers() }
+        if old.chatModel != settings.chatModel || old.ownerName != settings.ownerName || old.speakingStyle != settings.speakingStyle {
+            talk.restartQuietly()
+        }
         if old.background != settings.background { loadPortrait() }
         if old.ownerName != settings.ownerName { avatar.setInitials(from: settings.ownerName) }
         if old.renderer != settings.renderer {

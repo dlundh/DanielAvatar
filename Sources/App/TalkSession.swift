@@ -9,6 +9,10 @@ struct ChatMessage: Identifiable, Equatable {
 }
 
 /// Direct conversation with the avatar, by text or hands-free voice.
+///
+/// Hands-free is full duplex: the microphone stays on while the avatar talks, so you can cut in.
+/// Words the avatar itself is saying (heard back through the speakers) are filtered out, so only
+/// your own new words count as an interruption.
 @MainActor
 final class TalkSession: ObservableObject {
     @Published private(set) var messages: [ChatMessage] = []
@@ -20,38 +24,117 @@ final class TalkSession: ObservableObject {
     private unowned let app: AppModel
     private var claude: ClaudeSession?
     private var current: Task<Void, Never>?
+    private var filler: Task<Void, Never>?
+    private var turn = 0
+    /// Words the avatar has said in the current turn, for telling its echo apart from you.
+    private var avatarWords: Set<String> = []
+    private var lastAvatarSpeech = Date.distantPast
 
     init(app: AppModel) { self.app = app }
 
+    /// Starts Claude ahead of time so the first answer doesn't wait for it to boot.
+    func prewarm() {
+        _ = try? ensureSession()
+    }
+
     func restart() {
+        restartQuietly()
+        messages.append(ChatMessage(role: .system, text: "Started a new conversation."))
+    }
+
+    func restartQuietly() {
         claude?.stop()
         claude = nil
-        messages.append(ChatMessage(role: .system, text: "Started a new conversation."))
+        prewarm()
     }
 
     func toggleHandsFree() {
         handsFree.toggle()
         if handsFree {
             app.useSpeakers()
-            app.listener.onUtterance = { [weak self] text in self?.send(text) }
+            app.listener.muted = false
+            app.listener.endpointSilence = 0.7
+            app.listener.onPartial = { [weak self] text in self?.checkBargeIn(text) }
+            app.listener.onUtterance = { [weak self] text in self?.heard(text) }
+            app.pipeline.onSpeakingChanged = { [weak self] speaking in if !speaking { self?.lastAvatarSpeech = Date() } }
             app.listener.startMicrophone()
         } else {
+            app.listener.onPartial = nil
             app.listener.stop()
         }
     }
 
+    // MARK: interruptions
+
+    private var avatarBusy: Bool { app.pipeline.isSpeaking || thinking || !app.pipeline.queued.isEmpty }
+
+    private static func words(_ text: String) -> [String] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber && $0 != "'" }.map(String.init).filter { $0.count > 1 }
+    }
+
+    /// Your words that the avatar hasn't just said itself.
+    private func newWords(in text: String) -> [String] {
+        Self.words(text).filter { !avatarWords.contains($0) }
+    }
+
+    private func checkBargeIn(_ partial: String) {
+        guard handsFree, avatarBusy else { return }
+        // While it's talking, require two fresh words so its own echo or a cough doesn't stop it.
+        let needed = app.pipeline.isSpeaking ? 2 : 1
+        if newWords(in: partial).count >= needed { interruptForUser() }
+    }
+
+    private func interruptForUser() {
+        turn += 1
+        filler?.cancel()
+        app.pipeline.silence()
+        claude?.interrupt()
+        current?.cancel()
+        current = nil
+        thinking = false
+        activity = ""
+        if let i = messages.lastIndex(where: { $0.role == .avatar }), !messages[i].text.isEmpty, !messages[i].text.hasSuffix("—") {
+            messages[i].text += " —"
+        }
+    }
+
+    private func heard(_ text: String) {
+        // Drop utterances that are just the avatar heard back through the speakers.
+        let all = Self.words(text)
+        let fresh = newWords(in: text)
+        let recentlySpoke = avatarBusy || Date().timeIntervalSince(lastAvatarSpeech) < 1.5
+        if recentlySpoke, !all.isEmpty, Double(fresh.count) < max(2, Double(all.count) * 0.35) { return }
+        send(text)
+    }
+
+    // MARK: sending
+
     func send(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        app.pipeline.silence()
-        current?.cancel()
-        claude?.interrupt()
+        if avatarBusy { interruptForUser() }
         app.useSpeakers()
+        turn += 1
+        let myTurn = turn
+        avatarWords = []
         messages.append(ChatMessage(role: .user, text: text))
         messages.append(ChatMessage(role: .avatar, text: ""))
         let index = messages.count - 1
         thinking = true
         activity = ""
+        var spokeSomething = false
+
+        // If nothing is ready to say soon, cover the pause with a short filler, like a person would.
+        filler?.cancel()
+        if speakReplies {
+            filler = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1300))
+                guard !Task.isCancelled, myTurn == self.turn, !spokeSomething, !self.app.pipeline.isSpeaking else { return }
+                let line = self.activity.isEmpty ? SpeechPipeline.fillers.randomElement()! : "Let me check on that."
+                self.remember(line)
+                self.app.pipeline.sayFiller(line)
+            }
+        }
 
         current = Task { @MainActor in
             do {
@@ -60,23 +143,44 @@ final class TalkSession: ObservableObject {
                 let prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
                 var splitter = SentenceSplitter()
                 for try await piece in session.ask(prompt) {
-                    if Task.isCancelled { break }
+                    guard !Task.isCancelled, myTurn == self.turn else { break }
                     self.thinking = false
                     self.messages[index].text += piece
-                    if self.speakReplies { for s in splitter.push(piece) { self.app.pipeline.say(s) } }
+                    if self.speakReplies {
+                        for s in splitter.push(piece) {
+                            spokeSomething = true
+                            self.filler?.cancel()
+                            self.remember(s)
+                            self.app.pipeline.say(s)
+                        }
+                    }
                 }
-                if self.speakReplies, !Task.isCancelled, let rest = splitter.flush() { self.app.pipeline.say(rest) }
+                if self.speakReplies, !Task.isCancelled, myTurn == self.turn, let rest = splitter.flush() {
+                    self.remember(rest)
+                    self.app.pipeline.say(rest)
+                }
             } catch {
-                self.messages[index].text = "⚠️ \(error.localizedDescription)"
-                self.claude = nil
+                if myTurn == self.turn {
+                    self.messages[index].text = "⚠️ \(error.localizedDescription)"
+                    self.claude = nil
+                }
             }
-            self.thinking = false
-            self.activity = ""
+            if myTurn == self.turn {
+                self.thinking = false
+                self.activity = ""
+            }
             self.messages[index].text = self.messages[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
+    private func remember(_ sentence: String) {
+        avatarWords.formUnion(Self.words(sentence))
+        lastAvatarSpeech = Date()
+    }
+
     func stopSpeaking() {
+        turn += 1
+        filler?.cancel()
         app.pipeline.silence()
         claude?.interrupt()
         current?.cancel()

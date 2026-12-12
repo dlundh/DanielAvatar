@@ -43,6 +43,38 @@ final class SpeechPipeline: ObservableObject {
         monitor.volume = 0.6
     }
 
+    // MARK: fillers
+
+    static let fillers = ["Hmm, let me think.", "Good question.", "Let me check on that.", "Sure, one second."]
+    private var fillerCache: [String: Prepared] = [:]
+    private var fillerSignature = ""
+
+    /// Pre-synthesizes the short fillers in the current voice so they can play instantly.
+    func warmFillers() {
+        let s = settings()
+        let signature = "\(s.voiceEngine)|\(s.systemVoiceID)|\(s.speechRate)|\(s.voiceProfile?.referenceFile ?? "")|\(s.cloneSpeed)"
+        guard signature != fillerSignature else { return }
+        fillerSignature = signature
+        fillerCache = [:]
+        Task { @MainActor in
+            for f in Self.fillers {
+                guard let audio = await self.voice.synthesize(f, settings: s), signature == self.fillerSignature else { return }
+                self.fillerCache[f] = Prepared(text: f, audio: audio, envelope: PCM.envelope(audio), frames: nil, fps: 25)
+            }
+        }
+    }
+
+    /// Plays a cached filler right away (no synthesis wait). Returns false if none is ready.
+    @discardableResult
+    func sayFiller(_ text: String) -> Bool {
+        guard let item = fillerCache[text] ?? fillerCache.values.first else { return false }
+        let job = Task<Prepared?, Never> { item }
+        queued.append(item.text)
+        pending.append(job)
+        pump()
+        return true
+    }
+
     func say(_ sentence: String) {
         let text = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }

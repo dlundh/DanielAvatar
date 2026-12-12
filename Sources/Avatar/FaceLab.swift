@@ -10,6 +10,8 @@ import Vision
 @MainActor
 final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDelegate {
     @Published private(set) var isRecording = false
+    /// The camera is running and the preview is showing (before and during recording).
+    @Published private(set) var cameraLive = false
     @Published private(set) var elapsed: TimeInterval = 0
     @Published private(set) var prompt = ""
     @Published private(set) var status = ""
@@ -46,7 +48,11 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     }
 
     func prepareCamera() -> Bool {
-        guard session.inputs.isEmpty else { return true }
+        if !session.inputs.isEmpty {
+            let s = session
+            if !s.isRunning { DispatchQueue.global(qos: .userInitiated).async { s.startRunning() } }
+            return true
+        }
         guard let cam = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .external], mediaType: .video, position: .unspecified)
             .devices.first(where: { $0.localizedName != AvatarShared.cameraName && !$0.localizedName.localizedCaseInsensitiveContains("virtual") }),
               let input = try? AVCaptureDeviceInput(device: cam) else {
@@ -64,6 +70,7 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
     }
 
     func stopCamera() {
+        cameraLive = false
         let s = session
         DispatchQueue.global(qos: .userInitiated).async { s.stopRunning() }
     }
@@ -77,13 +84,22 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         guard prepareCamera() else { return }
         status = "Starting the camera…"
         // Recording only works once the capture session is actually running.
-        for _ in 0..<50 where !session.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
+        for _ in 0..<60 where !session.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
         guard session.isRunning, movieOutput.connection(with: .video)?.isActive == true else {
             fail("The camera didn't start. Close other apps using it (Teams, Zoom, FaceTime) and try again.")
             stopCamera()
             return
         }
-        try? await Task.sleep(for: .milliseconds(600))   // let exposure settle
+        // Show the live preview first: attaching it reconfigures the camera, which would end a recording
+        // already in progress. Then give exposure and focus a moment to settle.
+        cameraLive = true
+        status = "Get comfortable. Recording starts in a moment…"
+        try? await Task.sleep(for: .milliseconds(1800))
+        guard session.isRunning else {
+            fail("The camera stopped before recording could start. Try again.")
+            stopCamera()
+            return
+        }
         let url = Paths.avatar.appendingPathComponent("face-session-\(Int(Date().timeIntervalSince1970)).mov")
         finished = completion
         log("Recording to \(url.path)")
@@ -107,6 +123,10 @@ final class FaceLab: NSObject, ObservableObject, AVCaptureFileOutputRecordingDel
         if movieOutput.isRecording { movieOutput.stopRecording() }
         isRecording = false
         prompt = ""
+    }
+
+    nonisolated func fileOutput(_ output: AVCaptureFileOutput, didStartRecordingTo fileURL: URL, from connections: [AVCaptureConnection]) {
+        Task { @MainActor in self.log("Recording started") }
     }
 
     nonisolated func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL, from connections: [AVCaptureConnection], error: Error?) {

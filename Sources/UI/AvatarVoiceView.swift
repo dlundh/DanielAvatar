@@ -223,16 +223,18 @@ struct FaceLabSection: View {
 
     var body: some View {
         Section {
-            if face.isRecording {
+            if face.cameraLive || face.isRecording {
                 ZStack(alignment: .bottom) {
                     CameraPreview(session: face.session).aspectRatio(16 / 9, contentMode: .fit)
                     VStack(spacing: 6) {
-                        Text(face.prompt).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-                        ProgressView(value: min(1, face.elapsed / FaceLab.duration)).frame(width: 260)
+                        Text(face.isRecording ? face.prompt : face.status).font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                        if face.isRecording {
+                            ProgressView(value: min(1, face.elapsed / FaceLab.duration)).frame(width: 260)
+                        }
                     }
                     .padding(12).background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 10)).foregroundStyle(.white).padding(12)
                 }
-                Button("Stop early") { face.stopRecording() }
+                if face.isRecording { Button("Stop early") { face.stopRecording() } }
             } else {
                 Text("Record a 22-second guided webcam session. DanielAvatar checks every frame (head angle, sharpness, lighting, eyes open, mouth closed) and builds your avatar from the best still and the best few seconds of natural video.")
                     .foregroundStyle(.secondary)

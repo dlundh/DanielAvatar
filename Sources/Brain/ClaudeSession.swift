@@ -170,6 +170,11 @@ final class ClaudeSession: @unchecked Sendable {
     private func handle(_ obj: [String: Any]) {
         let type = obj["type"] as? String
         if let sid = obj["session_id"] as? String { sessionID = sid }
+        // A new turn is starting. Any interrupted turns still at the head never got a result; drop them
+        // so this turn's output reaches the right listener.
+        if type == "system", obj["subtype"] as? String == "init" {
+            while turns.count > 1, turns.first?.discard == true { turns.removeFirst() }
+        }
         guard let turn = turns.first else { return }
 
         switch type {
