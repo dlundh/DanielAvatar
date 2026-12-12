@@ -26,9 +26,13 @@ final class TalkSession: ObservableObject {
     private var current: Task<Void, Never>?
     private var filler: Task<Void, Never>?
     private var turn = 0
-    /// Words the avatar has said in the current turn, for telling its echo apart from you.
-    private var avatarWords: Set<String> = []
+    /// What the avatar said recently, for telling its own voice coming back through the speakers apart from you.
+    private var spoken: [(words: [String], at: Date)] = []
     private var lastAvatarSpeech = Date.distantPast
+    private var avatarWords: Set<String> {
+        let cutoff = Date().addingTimeInterval(-45)
+        return Set(spoken.filter { $0.at > cutoff }.flatMap(\.words))
+    }
 
     init(app: AppModel) { self.app = app }
 
@@ -58,7 +62,11 @@ final class TalkSession: ObservableObject {
             app.listener.onUtterance = { [weak self] text in self?.heard(text) }
             app.pipeline.onSpeakingChanged = { [weak self] speaking in if !speaking { self?.lastAvatarSpeech = Date() } }
             app.listener.startMicrophone()
+            // Play replies through the microphone's engine so echo cancellation can remove them.
+            if app.listener.echoCancelling, !app.meetingAgent.isActive { app.pipeline.echoOut = app.listener.echoCancelledOutput }
         } else {
+            app.pipeline.echoOut?.stop()
+            app.pipeline.echoOut = nil
             app.listener.onPartial = nil
             app.listener.stop()
         }
@@ -79,9 +87,19 @@ final class TalkSession: ObservableObject {
 
     private func checkBargeIn(_ partial: String) {
         guard handsFree, avatarBusy else { return }
-        // While it's talking, require two fresh words so its own echo or a cough doesn't stop it.
-        let needed = app.pipeline.isSpeaking ? 2 : 1
-        if newWords(in: partial).count >= needed { interruptForUser() }
+        // While it's talking, require fresh words (not its own) so its echo or a cough doesn't stop it.
+        let all = Self.words(partial)
+        let fresh = newWords(in: partial)
+        let needed = app.pipeline.isSpeaking ? (app.listener.echoCancelling ? 2 : 3) : 1
+        if fresh.count >= needed, Double(fresh.count) >= Double(all.count) * 0.5 { interruptForUser() }
+    }
+
+    /// Share of the recognized words that the avatar itself said recently.
+    private func echoShare(_ text: String) -> Double {
+        let all = Self.words(text)
+        guard !all.isEmpty else { return 0 }
+        let mine = avatarWords
+        return Double(all.filter(mine.contains).count) / Double(all.count)
     }
 
     private func interruptForUser() {
@@ -101,9 +119,13 @@ final class TalkSession: ObservableObject {
     private func heard(_ text: String) {
         // Drop utterances that are just the avatar heard back through the speakers.
         let all = Self.words(text)
-        let fresh = newWords(in: text)
-        let recentlySpoke = avatarBusy || Date().timeIntervalSince(lastAvatarSpeech) < 1.5
-        if recentlySpoke, !all.isEmpty, Double(fresh.count) < max(2, Double(all.count) * 0.35) { return }
+        guard !all.isEmpty else { return }
+        // Recognition finishes a moment after the sound, so look back several seconds, not just "while speaking".
+        let recentlySpoke = avatarBusy || Date().timeIntervalSince(lastAvatarSpeech) < 8
+        if recentlySpoke, echoShare(text) >= 0.6 {
+            Diagnostics.log("Ignored its own voice: \(text.prefix(60))")
+            return
+        }
         // A small acknowledging nod as the person finishes, like someone actually listening.
         if app.avatar.isLive, all.count >= 5, !avatarBusy, Double.random(in: 0...1) < 0.6 { app.engine.liveReact() }
         send(text)
@@ -118,7 +140,6 @@ final class TalkSession: ObservableObject {
         app.useSpeakers()
         turn += 1
         let myTurn = turn
-        avatarWords = []
         TurnClock.begin("you: \(text.prefix(60))")
         // Movement requests ("look to the left") happen instantly, before Claude even answers.
         let performed = app.avatar.isLive ? BodyLanguage.directRequest(in: text) : []
@@ -214,7 +235,8 @@ final class TalkSession: ObservableObject {
     }
 
     private func remember(_ sentence: String) {
-        avatarWords.formUnion(Self.words(BodyLanguage.stripForDisplay(sentence)))
+        spoken.append((Self.words(BodyLanguage.stripForDisplay(sentence)), Date()))
+        spoken.removeAll { $0.at < Date().addingTimeInterval(-90) }
         lastAvatarSpeech = Date()
     }
 

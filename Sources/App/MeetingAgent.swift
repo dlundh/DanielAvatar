@@ -83,6 +83,7 @@ final class MeetingAgent: ObservableObject {
         if let vmic = AudioDevices.find(settings.virtualMicName, output: true) ?? AudioDevices.find("BlackHole", output: true) {
             previousInput = AudioDevices.defaultInput
             if let inDev = AudioDevices.find(vmic.name, output: false) { AudioDevices.setDefaultInput(inDev.id) }
+            app.pipeline.echoOut = nil   // meetings speak through the virtual microphone
             app.pipeline.primary.setDevice(vmic.id)
             app.pipeline.monitor.setDevice(nil)
             app.pipeline.monitorEnabled = settings.monitorLocally

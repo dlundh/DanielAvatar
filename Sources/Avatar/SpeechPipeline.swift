@@ -20,6 +20,10 @@ final class SpeechPipeline: ObservableObject {
     /// Local monitor copy during meetings, so the owner hears what the avatar says.
     let monitor = AudioOut()
     var monitorEnabled = false
+    /// While talking hands-free, speech plays through the microphone's echo-cancelling engine instead.
+    var echoOut: AudioOut?
+    /// Where the avatar's speech goes right now.
+    var out: AudioOut { echoOut ?? primary }
 
     private var generation = 0
     /// A queued sentence: either already voiced (system voice, fillers) or to be streamed from the cloned voice.
@@ -131,6 +135,7 @@ final class SpeechPipeline: ObservableObject {
         player?.cancel()
         player = nil
         primary.stop()
+        echoOut?.stop()
         monitor.stop()
         avatar.stopSpeaking()
         if avatar.isLive { engine.liveCancel() }
@@ -178,7 +183,7 @@ final class SpeechPipeline: ObservableObject {
                     if let start {
                         self.engine.liveGesture(item.actions, at: start)
                         TurnClock.mark(String(format: "face: speech starts in %.2fs", start - Date().timeIntervalSince1970))
-                        self.primary.schedule(item.audio, atWallTime: start)
+                        self.out.schedule(item.audio, atWallTime: start)
                         if self.monitorEnabled { self.monitor.schedule(item.audio, atWallTime: start) }
                         liveEnd = max(liveEnd, start + Double(item.audio.frameLength) / item.audio.format.sampleRate)
                         self.onSpoken?(item.text)
@@ -186,10 +191,10 @@ final class SpeechPipeline: ObservableObject {
                     }
                 }
                 TurnClock.mark("speaking (no live face)")
-                let latency = self.primary.outputLatency
+                let latency = self.out.outputLatency
                 self.avatar.begin(envelope: item.envelope, frames: item.frames, clipFPS: item.fps, delay: latency)
                 if self.monitorEnabled { self.monitor.enqueue(item.audio) }
-                await self.primary.play(item.audio)
+                await self.out.play(item.audio)
                 guard gen == self.generation else { return }
                 self.onSpoken?(item.text)
             }
@@ -237,19 +242,19 @@ final class SpeechPipeline: ObservableObject {
                     // Continuing pieces are appended straight after the previous one for gapless audio;
                     // a fresh start is scheduled for the moment its frames are due.
                     if chunk.contiguous, end - now > 0.03 {
-                        primary.enqueue(buf)
+                        out.enqueue(buf)
                         if monitorEnabled { monitor.enqueue(buf) }
                     } else {
                         TurnClock.mark(String(format: "face: speech starts in %.2fs", start - now))
-                        primary.schedule(buf, atWallTime: start)
+                        out.schedule(buf, atWallTime: start)
                         if monitorEnabled { monitor.schedule(buf, atWallTime: start) }
                     }
                     if first2 { engine.liveGesture(actions, at: start); first2 = false }
                     end = max(end, start + chunk.seconds)
                 } else {
                     // Built-in face: queue the audio and move the mouth when this piece begins.
-                    let startAt = max(now + primary.outputLatency, end)
-                    primary.enqueue(buf)
+                    let startAt = max(now + out.outputLatency, end)
+                    out.enqueue(buf)
                     if monitorEnabled { monitor.enqueue(buf) }
                     let env = PCM.envelope(buf)
                     let delay = startAt - now

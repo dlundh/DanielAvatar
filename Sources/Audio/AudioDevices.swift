@@ -80,19 +80,24 @@ enum AudioDevices {
 /// Plays the avatar's speech. One instance plays to the speakers (talk mode, local monitoring),
 /// another plays into the virtual microphone during meetings.
 final class AudioOut {
-    private let engine = AVAudioEngine()
+    private let engine: AVAudioEngine
     private let player = AVAudioPlayerNode()
+    private let shared: Bool
     private(set) var deviceID: AudioDeviceID?
     var volume: Float { get { player.volume } set { player.volume = newValue } }
 
-    init() {
+    /// `sharedEngine`: play through another engine (the microphone's, so Apple's echo cancellation knows what
+    /// the speakers are playing and removes it from what the microphone hears).
+    init(sharedEngine: AVAudioEngine? = nil) {
+        engine = sharedEngine ?? AVAudioEngine()
+        shared = sharedEngine != nil
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: PCM.standard)
     }
 
     /// Routes output to a specific device (nil = system default).
     func setDevice(_ id: AudioDeviceID?) {
-        guard id != deviceID else { return }
+        guard !shared, id != deviceID else { return }
         let wasRunning = engine.isRunning
         engine.stop()
         deviceID = id

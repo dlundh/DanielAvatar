@@ -26,6 +26,10 @@ final class SpeechListener: ObservableObject {
     private var tick: Timer?
     private let engine = AVAudioEngine()
     private var usingMic = false
+    /// True while Apple's voice processing (echo cancellation, noise suppression) is on for the microphone.
+    @Published private(set) var echoCancelling = false
+    /// Speaker output that shares the microphone's engine, so its sound is cancelled from what the mic hears.
+    private(set) lazy var echoCancelledOutput = AudioOut(sharedEngine: engine)
 
     init(locale: Locale = Locale(identifier: "en-US")) {
         recognizer = SFSpeechRecognizer(locale: locale)
@@ -39,12 +43,27 @@ final class SpeechListener: ObservableObject {
 
     func startMicrophone() {
         guard !isListening else { return }
+        _ = echoCancelledOutput   // attach the speaker player before configuring voice processing
+        engine.stop()
         let input = engine.inputNode
+        do {
+            try input.setVoiceProcessingEnabled(true)
+            if #available(macOS 14.0, *) {
+                // Don't turn other apps' audio down while listening.
+                input.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                    enableAdvancedDucking: false, duckingLevel: .min)
+            }
+            echoCancelling = true
+        } catch {
+            echoCancelling = false
+            Diagnostics.log("Echo cancellation unavailable: \(error.localizedDescription)")
+        }
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         let fmt = input.outputFormat(forBus: 0)
         guard fmt.sampleRate > 0 else { lastError = "No microphone available"; return }
         input.removeTap(onBus: 0)
         input.installTap(onBus: 0, bufferSize: 2048, format: fmt) { [weak self] buffer, _ in
-            guard let converted = PCM.convert(buffer) else { return }
+            guard let mono = Self.firstChannel(buffer), let converted = PCM.convert(mono) else { return }
             Task { @MainActor in self?.feed(converted) }
         }
         do {
@@ -70,6 +89,8 @@ final class SpeechListener: ObservableObject {
         if usingMic {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
+            if echoCancelling { try? engine.inputNode.setVoiceProcessingEnabled(false); echoCancelling = false }
+            usingMic = false
         }
         task?.cancel(); task = nil
         request = nil
@@ -141,6 +162,24 @@ final class SpeechListener: ObservableObject {
     private func resetUtterance() {
         partial = ""
         if isListening { newRequest() }
+    }
+
+    /// Voice processing can deliver several microphone channels; recognition only needs the first.
+    nonisolated private static func firstChannel(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let f = buffer.format
+        guard f.channelCount > 1 else { return buffer }
+        guard let src = buffer.floatChannelData,
+              let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: f.sampleRate, channels: 1, interleaved: false),
+              let out = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: buffer.frameLength),
+              let dst = out.floatChannelData else { return f.channelCount <= 2 ? buffer : nil }
+        out.frameLength = buffer.frameLength
+        if f.isInterleaved {
+            let n = Int(f.channelCount)
+            for i in 0..<Int(buffer.frameLength) { dst[0][i] = src[0][i * n] }
+        } else {
+            dst[0].update(from: src[0], count: Int(buffer.frameLength))
+        }
+        return out
     }
 
     /// One-shot transcription of a recorded file (Voice Lab).
