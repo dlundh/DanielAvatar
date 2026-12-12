@@ -48,6 +48,8 @@ struct SetupView: View {
             } header: { Text("Brain & devices") }
         }
         .formStyle(.grouped)
+        // Re-check whenever you come back from System Settings.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in tick += 1 }
     }
 
     @ViewBuilder private var modelOptions: some View {
@@ -59,6 +61,7 @@ struct SetupView: View {
     private func fixLabel(_ id: String) -> String {
         switch id {
         case "camera": return "Install camera"
+        case "screen": return app.screenPermissionRequested ? "Relaunch" : "Allow"
         case "mic": return "Install BlackHole…"
         case "claude": return "Install Claude Code…"
         default: return "Allow"

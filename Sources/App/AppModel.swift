@@ -261,7 +261,10 @@ final class AppModel: ObservableObject {
             Check(id: "speech", title: "Microphone & speech recognition", ok: speechOK, detail: speechOK ? "Allowed" : "Needed to talk to the avatar"),
             Check(id: "fast", title: "Apple on-device model", ok: FastBrain.isAvailable, detail: FastBrain.availabilityDescription + " — used for instant meeting decisions"),
             Check(id: "calendar", title: "Calendars", ok: EKEventStore.authorizationStatus(for: .event) == .fullAccess, detail: calendar.access),
-            Check(id: "screen", title: "Screen & system audio recording", ok: MeetingCapture.hasPermission(), detail: "Lets the avatar hear and show the meeting"),
+            Check(id: "screen", title: "Screen & system audio recording", ok: MeetingCapture.hasPermission(),
+                  detail: MeetingCapture.hasPermission() ? "Lets the avatar hear and show the meeting"
+                      : (screenPermissionRequested ? "Allowed it in System Settings? macOS applies it only after DanielAvatar restarts — click Relaunch."
+                                                   : "Lets the avatar hear and show the meeting")),
             Check(id: "ax", title: "Accessibility", ok: MeetingJoiner.hasAccessibility, detail: "Lets it press Join / Leave in meeting apps"),
             Check(id: "camera", title: "DanielAvatar Camera", ok: VirtualCameraFeeder.isInstalled, detail: cameraInstaller.status.isEmpty ? "Virtual webcam for Teams, Zoom and Meet" : cameraInstaller.status),
             Check(id: "mic", title: "Virtual microphone", ok: vmic != nil, detail: vmic?.name ?? "Install BlackHole 2ch (free)"),
@@ -274,7 +277,12 @@ final class AppModel: ObservableObject {
         switch id {
         case "speech": _ = await SpeechListener.requestPermissions()
         case "calendar": await calendar.requestAccess(); await calendar.refresh(icsFeeds: settings.icsFeeds)
-        case "screen": MeetingCapture.requestPermission()
+        case "screen":
+            if screenPermissionRequested { relaunch() } else {
+                MeetingCapture.requestPermission()
+                screenPermissionRequested = true
+                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+            }
         case "ax": MeetingJoiner.requestAccessibility()
         case "camera": cameraInstaller.activate()
         case "mic": runInTerminal("brew install --cask blackhole-2ch")
@@ -282,6 +290,18 @@ final class AppModel: ObservableObject {
         default: break
         }
         objectWillChange.send()
+    }
+
+    @Published var screenPermissionRequested = false
+
+    /// Quits and reopens the app (macOS applies Screen Recording permission only to a fresh launch).
+    func relaunch() {
+        engine.stop()
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/sh")
+        p.arguments = ["-c", "sleep 1; /usr/bin/open \"\(Bundle.main.bundlePath)\""]
+        try? p.run()
+        NSApp.terminate(nil)
     }
 
     func runInTerminal(_ command: String) {
