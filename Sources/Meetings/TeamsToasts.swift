@@ -9,19 +9,52 @@ enum TeamsToasts {
     struct Word { let text: String; let screenRect: CGRect }
 
     /// The text currently showing in Teams' notification layer, with each line's position on screen. Empty if nothing.
+    private static var reported = false
+    private static var lastError = ""
+    private static func report(_ s: String) { if !reported { reported = true; Diagnostics.log("[meeting] Teams notification layer: \(s)") } }
+
     static func read() async -> [Word] {
-        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
-              let window = content.windows.first(where: {
-                  ($0.owningApplication?.bundleIdentifier ?? "").hasSuffix("teams2.notificationcenter") && $0.frame.width > 100
-              }) else { return [] }
+        guard let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else {
+            report("couldn't list windows"); return []
+        }
+        let candidates = content.windows.filter { ($0.owningApplication?.bundleIdentifier ?? "").hasSuffix("teams2.notificationcenter") }
+        guard let window = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }),
+              window.frame.width > 100 else {
+            report("not found (\(candidates.count) windows)"); return []
+        }
         let config = SCStreamConfiguration()
         config.width = Int(window.frame.width * 2)
         config.height = Int(window.frame.height * 2)
         config.showsCursor = false
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window),
-                                                                      configuration: config) else { return [] }
+        var image: CGImage?
+        do {
+            image = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: window), configuration: config)
+        } catch { lastError = error.localizedDescription }
+        if image == nil, let display = content.displays.first(where: { $0.frame.intersects(window.frame) }) {
+            // Teams keeps that window out of window captures; read the same area of the screen instead
+            // (only Teams' windows, and only for the text — nothing is kept).
+            let apps = content.applications.filter { ($0.bundleIdentifier).hasPrefix("com.microsoft.teams2") }
+            let area = CGRect(x: window.frame.minX - display.frame.minX, y: window.frame.minY - display.frame.minY,
+                              width: window.frame.width, height: window.frame.height)
+            config.sourceRect = area
+            do {
+                image = try await SCScreenshotManager.captureImage(
+                    contentFilter: SCContentFilter(display: display, including: apps, exceptingWindows: []), configuration: config)
+            } catch { lastError = error.localizedDescription }
+            if image == nil {
+                // Last resort: that area of the screen as you see it.
+                do {
+                    image = try await SCScreenshotManager.captureImage(
+                        contentFilter: SCContentFilter(display: display, excludingWindows: []), configuration: config)
+                } catch { lastError = error.localizedDescription }
+            }
+        }
+        guard let image else {
+            report("found \(window.frame) but capture failed: \(lastError)"); return []
+        }
+        report("found \(window.frame), on screen \(window.isOnScreen), capture ok")
         let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .fast
+        request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         try? VNImageRequestHandler(cgImage: image).perform([request])
         let frame = window.frame   // screen points, top-left origin (same as CGEvent coordinates)

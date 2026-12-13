@@ -553,7 +553,7 @@ final class AppModel: ObservableObject {
         lastAnswered = Date()
         if MeetingJoiner.press(call.accept) {
             Diagnostics.log("[meeting] \(call.isMeeting ? "Joining a meeting you started" : "Answered a call from you") (“\(call.label)”): the avatar will step in")
-            startedByCamera = true   // it ends with the call, like a meeting you chose the camera in
+            if !call.isMeeting { takeCall() }
             if call.isMeeting {
                 // A meeting opens on Teams' pre-join screen first: press "Join now" there.
                 Task { @MainActor in
@@ -585,13 +585,17 @@ final class AppModel: ObservableObject {
             guard !words.isEmpty else { return }
             let text = words.map(\.text).joined(separator: " · ")
             let lower = text.lowercased()
+            // A ringing call shows Accept (with video / with audio) and Decline buttons.
+            let squashed = lower.replacingOccurrences(of: "8", with: "e").replacingOccurrences(of: "@", with: "e")
+            let isCall = ["calling", "incoming", "video call", "audio call", "call from", "decline", "accept", "with video", "with audio"]
+                .contains(where: squashed.contains)
+            let isMeeting = lower.contains("join") && (lower.contains("meeting") || lower.contains("started"))
+            // Only Teams call/meeting notifications are logged (that screen area can show other things too).
+            guard isCall || isMeeting else { return }
             if text != self.lastToastLog {
                 self.lastToastLog = text
                 Diagnostics.log("[meeting] Teams notification: \(text.prefix(240))")
             }
-            let isCall = ["calling", "incoming", "video call", "audio call", "call from", "is calling"].contains(where: lower.contains)
-            let isMeeting = lower.contains("join") && (lower.contains("meeting") || lower.contains("started"))
-            guard isCall || isMeeting else { return }
             let allowed = (self.settings.answerCallsFrom.isEmpty ? self.settings.ownerName : self.settings.answerCallsFrom)
                 .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { $0.count >= 3 }
             guard allowed.contains(where: lower.contains) else {
@@ -600,16 +604,19 @@ final class AppModel: ObservableObject {
                 return
             }
             self.lastAnswered = Date()
-            self.startedByCamera = true
             if isCall {
-                if let accept = words.first(where: { $0.text.lowercased().hasPrefix("accept") }) {
+                // The left-most Accept is "with video".
+                let accepts = words.filter { $0.text.lowercased().replacingOccurrences(of: "8", with: "e").hasPrefix("acc") }
+                if let accept = accepts.min(by: { $0.screenRect.minX < $1.screenRect.minX }) {
                     TeamsToasts.click(accept.screenRect)
                     Diagnostics.log("[meeting] Answered your call (clicked “\(accept.text)”): the avatar will step in")
                 } else {
                     TeamsToasts.acceptVideoCallShortcut()
                     Diagnostics.log("[meeting] Answered your call (Teams shortcut ⌘⇧A): the avatar will step in")
                 }
+                self.takeCall()
             } else if let join = words.first(where: { $0.text.lowercased().hasPrefix("join") }) {
+                self.startedByCamera = true
                 TeamsToasts.click(join.screenRect)
                 Diagnostics.log("[meeting] Joining the meeting you started (clicked “\(join.text)”)")
                 for _ in 0..<20 {
@@ -617,6 +624,21 @@ final class AppModel: ObservableObject {
                     if MeetingJoiner.pressJoinNow(.teams) { Diagnostics.log("[meeting] Pressed “Join now”"); break }
                 }
             }
+        }
+    }
+
+    /// The avatar takes a call you made to it: it starts listening and talking as soon as the call connects —
+    /// whatever camera Teams uses — and the session ends when the call does.
+    private func takeCall() {
+        Task { @MainActor in
+            for _ in 0..<10 {
+                try? await Task.sleep(for: .seconds(1))
+                if AudioDevices.appIsCapturing(bundlePrefix: "com.microsoft.teams") { break }
+            }
+            guard !self.meetingAgent.isActive else { return }
+            self.micBridge.stop()
+            self.meetingAgent.isCallSession = true
+            await self.joinCurrentMeeting(.teams, title: "Call with \(self.settings.ownerFirstName)")
         }
     }
 
@@ -635,7 +657,7 @@ final class AppModel: ObservableObject {
             startedByCamera = true
             let name = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
             Task { await joinCurrentMeeting(.teams, title: name) }
-        } else if viewers == 0, meetingAgent.isActive, startedByCamera {
+        } else if viewers == 0, meetingAgent.isActive, startedByCamera, !meetingAgent.isCallSession {
             Diagnostics.log("[meeting] Switched back to your own camera: the avatar steps out")
             startedByCamera = false
             Task { await meetingAgent.leave(pressLeave: false) }

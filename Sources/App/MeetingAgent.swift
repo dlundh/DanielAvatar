@@ -272,8 +272,15 @@ final class MeetingAgent: ObservableObject {
 
     /// You left (or the meeting ended) in the meeting app itself: its meeting window has been gone for a few seconds.
     private var windowMissingSince: Date?
+    /// A Teams call (not a meeting): it lives in the Chat window, so it's over when Teams stops using audio.
+    var isCallSession = false
     private func meetingWindowGone() -> Bool {
         guard phase == .live else { return false }
+        if isCallSession {
+            if AudioDevices.appIsCapturing(bundlePrefix: "com.microsoft.teams") { windowMissingSince = nil; return false }
+            if windowMissingSince == nil { windowMissingSince = Date(); return false }
+            return Date().timeIntervalSince(windowMissingSince!) >= 5
+        }
         // Teams keeps the window after you leave, showing "You left the meeting / Rejoin": read that too.
         let over = watcher.callEnded || (platform == .teams && AppModel.openMeetingWindowTitle(.teams, onScreenOnly: false) == nil)
         if !over { windowMissingSince = nil; return false }
@@ -377,6 +384,7 @@ final class MeetingAgent: ObservableObject {
         claude = nil
         activity = ""
         thinking = ""
+        isCallSession = false
         app.leftMeetingWindow = AppModel.openMeetingWindowTitle()
         phase = .ended
     }
