@@ -125,6 +125,12 @@ final class AppModel: ObservableObject {
         // An older DanielAvatar Camera can't tell when a meeting is showing it: update it (no approval needed).
         if VirtualCameraFeeder.isInstalled, VirtualCameraFeeder.viewers == nil, Bundle.main.bundlePath.hasPrefix("/Applications") {
             Diagnostics.log("Updating DanielAvatar Camera")
+            // This app still holds the old camera until it restarts: no picture in meetings, no "camera chosen" signal.
+            cameraInstaller.onCompleted = { [weak self] in
+                guard let self, !self.meetingAgent.isActive else { return }
+                Diagnostics.log("DanielAvatar Camera updated; restarting to connect to it")
+                self.relaunch()
+            }
             cameraInstaller.activate()
         }
         if engine.isInstalled {

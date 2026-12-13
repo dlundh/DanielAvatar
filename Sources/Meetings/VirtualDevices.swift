@@ -112,6 +112,8 @@ final class VirtualCameraFeeder: @unchecked Sendable {
 @MainActor
 final class CameraExtensionInstaller: NSObject, ObservableObject, OSSystemExtensionRequestDelegate {
     @Published var status = ""
+    /// Called after an install or update finishes (the app then needs a fresh start to talk to the new camera).
+    var onCompleted: (() -> Void)?
 
     func activate() {
         guard Bundle.main.bundlePath.hasPrefix("/Applications") else {
@@ -134,6 +136,7 @@ final class CameraExtensionInstaller: NSObject, ObservableObject, OSSystemExtens
     nonisolated func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         Task { @MainActor in
             self.status = result == .completed ? "Camera installed. Pick “DanielAvatar Camera” in Teams, Zoom and Meet." : "Will finish after a restart."
+            if result == .completed { self.onCompleted?() }
         }
     }
 
