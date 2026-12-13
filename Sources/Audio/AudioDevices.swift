@@ -140,13 +140,24 @@ final class AudioOut {
         shared = sharedEngine != nil
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: PCM.standard)
+        // A meeting app changing the device's format stops the engine; bring it back on the same device.
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
+            guard let self, !self.shared, Date().timeIntervalSince(self.lastRebuild) > 2 else { return }
+            self.lastRebuild = Date()
+            Diagnostics.log("Audio out: device configuration changed; restarting output")
+            self.rebuild()
+            _ = DACatchObjC { self.player.play() }
+        }
     }
+    private var configObserver: NSObjectProtocol?
+    private var lastRebuild = Date.distantPast
+    deinit { if let o = configObserver { NotificationCenter.default.removeObserver(o) } }
 
     /// Routes output to a specific device (nil = system default).
     func setDevice(_ id: AudioDeviceID?) {
         guard !shared, id != deviceID else { return }
         let wasRunning = engine.isRunning
-        player.stop()
+        _ = DACatchObjC { self.player.stop() }
         engine.stop()
         deviceID = id
         if var dev = id ?? Optional(AudioDevices.defaultOutput), let unit = engine.outputNode.audioUnit {
@@ -157,51 +168,93 @@ final class AudioOut {
             let name = AudioDevices.all().first { $0.id == now }?.name ?? "?"
             Diagnostics.log("Audio out → device \(dev): status \(st), now playing to \(name)")
         }
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        _ = DACatchObjC { self.engine.connect(self.engine.mainMixerNode, to: self.engine.outputNode, format: nil) }
+        lastRebuild = Date()
         if wasRunning { try? start() }
     }
 
     func start() throws {
+        if engine.isRunning, player.isPlaying { return }
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
-            // Stopping the engine (e.g. to switch to the virtual microphone) halts the player too, but it can
-            // still report isPlaying — so buffers queue up and are never heard. Always restart it with the engine.
-            player.play()
         }
+        // Stopping the engine (e.g. to switch to the virtual microphone) halts the player too, but it can
+        // still report isPlaying — so buffers queue up and are never heard. Always restart it with the engine.
+        try playSafely()
+    }
+
+    /// AVAudioPlayerNode.play() raises an Objective-C exception (which would freeze and crash the app) if the
+    /// engine stopped underneath it — e.g. a meeting app reconfiguring the device. Catch it and rebuild once.
+    private func playSafely() throws {
+        if let err = DACatchObjC({ self.player.play() }) {
+            Diagnostics.log("Audio out: player couldn't start (\(err.localizedDescription)); rebuilding the output")
+            rebuild()
+            if let err2 = DACatchObjC({ self.player.play() }) {
+                Diagnostics.log("Audio out: still couldn't start (\(err2.localizedDescription))")
+                throw err2
+            }
+        }
+    }
+
+    /// Reconnects the player and output and restarts the engine on the current device.
+    private func rebuild() {
+        _ = DACatchObjC {
+            self.player.stop()
+            if !self.shared { self.engine.stop() }
+            self.engine.disconnectNodeOutput(self.player)
+            self.engine.connect(self.player, to: self.engine.mainMixerNode, format: PCM.standard)
+            if !self.shared { self.engine.connect(self.engine.mainMixerNode, to: self.engine.outputNode, format: nil) }
+        }
+        if !shared, let id = deviceID, let unit = engine.outputNode.audioUnit {
+            var dev = id
+            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                 &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+        }
+        engine.prepare()
+        try? engine.start()
+    }
+
+    /// Schedules safely: scheduling on a player whose engine stopped also raises an exception.
+    private func scheduleSafely(_ work: @escaping () -> Void) -> Bool {
+        if let err = DACatchObjC(work) {
+            Diagnostics.log("Audio out: couldn't queue audio (\(err.localizedDescription))")
+            return false
+        }
+        return true
     }
 
     /// Plays a buffer and returns when it has been heard (or when `stop()` is called).
     func play(_ buffer: AVAudioPCMBuffer) async {
         guard let buf = PCM.convert(buffer) else { return }
         do { try start() } catch { return }
-        if !player.isPlaying { player.play() }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
-            player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in c.resume() }
+            let ok = scheduleSafely {
+                self.player.scheduleBuffer(buf, at: nil, options: [], completionCallbackType: .dataPlayedBack) { _ in c.resume() }
+            }
+            if !ok { c.resume() }
         }
     }
 
     /// Fire-and-forget playback (used for the local monitor copy).
     func enqueue(_ buffer: AVAudioPCMBuffer) {
         guard let buf = PCM.convert(buffer), (try? start()) != nil else { return }
-        if !player.isPlaying { player.play() }
-        player.scheduleBuffer(buf, completionHandler: nil)
+        _ = scheduleSafely { self.player.scheduleBuffer(buf, completionHandler: nil) }
     }
 
     /// Schedules a buffer to be heard at wall-clock time `wallTime` (Unix seconds), compensating for device latency.
     func schedule(_ buffer: AVAudioPCMBuffer, atWallTime wallTime: Double) {
         guard let buf = PCM.convert(buffer), (try? start()) != nil else { return }
-        if !player.isPlaying { player.play() }
         let delta = wallTime - Date().timeIntervalSince1970 - outputLatency
         if delta <= 0.005 {
-            player.scheduleBuffer(buf, completionHandler: nil)
+            _ = scheduleSafely { self.player.scheduleBuffer(buf, completionHandler: nil) }
         } else {
             let host = mach_absolute_time() + AVAudioTime.hostTime(forSeconds: delta)
-            player.scheduleBuffer(buf, at: AVAudioTime(hostTime: host), options: [], completionHandler: nil)
+            _ = scheduleSafely { self.player.scheduleBuffer(buf, at: AVAudioTime(hostTime: host), options: [], completionHandler: nil) }
         }
     }
 
-    func stop() { player.stop() }
+    func stop() { _ = DACatchObjC { self.player.stop() } }
 
     /// Seconds of audio the device adds before the listener hears it.
     var outputLatency: TimeInterval { engine.outputNode.presentationLatency }

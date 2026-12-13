@@ -29,6 +29,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.dlundh.DanielAvatar
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/DanielAvatar.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/Support/ObjC/DanielAvatar-Bridging.h
     dependencies:
       - target: DanielAvatarCamera
         embed: true

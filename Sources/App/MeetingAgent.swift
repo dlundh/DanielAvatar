@@ -659,6 +659,14 @@ final class MeetingAgent: ObservableObject {
 
     private func ensureMuted(retries: Int) {
         guard let platform else { return }
+        // On a call with you, the virtual mic only ever carries the avatar's voice: leave it open the whole time
+        // instead of toggling the (often differently labelled) call-window mic button.
+        if isCallSession {
+            muteControl = false
+            MeetingJoiner.setMuted(false, platform: platform)
+            log("Call with you: the mic stays open.")
+            return
+        }
         Task { @MainActor in
             for _ in 0..<retries {
                 if MeetingJoiner.setMuted(true, platform: platform) {
