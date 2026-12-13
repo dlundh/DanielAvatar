@@ -39,52 +39,87 @@ enum MeetingJoiner {
     /// Clicks a "Leave" / "Hang up" control if present.
     /// An incoming call in the meeting app: its Accept button (video preferred) and every text on that window
     /// (to see who's calling). Nil when nothing is ringing.
-    struct IncomingCall { let accept: AXUIElement; let label: String; let texts: [String] }
+    struct IncomingCall { let accept: AXUIElement; let label: String; let texts: [String]; let isMeeting: Bool }
 
-    static func incomingCall(_ platform: MeetingPlatform) -> IncomingCall? {
-        guard smallWindowShowing(platform) else { return nil }
-        for running in NSWorkspace.shared.runningApplications where (running.bundleIdentifier ?? "").hasPrefix(platform.bundleIDs.first ?? "-") {
+    /// Everything readable in small Teams windows and in Teams notification banners right now (for the log).
+    static func teamsPopups(_ platform: MeetingPlatform) -> [String] {
+        var out: [String] = []
+        for (window, _) in popupWindows(platform) {
+            var texts: [String] = []
+            collect(window, into: &texts, accepts: nil, depth: 0)
+            if !texts.isEmpty { out.append(texts.joined(separator: " · ")) }
+        }
+        return out
+    }
+
+    /// Small Teams windows (call toasts) plus macOS notification banners that mention Teams.
+    private static func popupWindows(_ platform: MeetingPlatform) -> [(AXUIElement, String)] {
+        var result: [(AXUIElement, String)] = []
+        let prefix = platform.bundleIDs.first ?? "-"
+        for running in NSWorkspace.shared.runningApplications {
+            let bid = running.bundleIdentifier ?? ""
+            let isTeams = bid.hasPrefix(prefix), isBanner = bid == "com.apple.notificationcenterui"
+            guard isTeams || isBanner else { continue }
             let app = AXUIElementCreateApplication(running.processIdentifier)
-            exposeWebContent(app)
+            if isTeams { exposeWebContent(app) }
             var windows: CFTypeRef?
             guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
                   let list = windows as? [AXUIElement] else { continue }
             for window in list {
-                // A ringing call is a small notification window; skip the big main/meeting windows (cheap).
                 var sizeRef: CFTypeRef?
                 var size = CGSize.zero
                 if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success, let v = sizeRef,
                    CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &size) }
-                guard size.width > 0, size.width < 800, size.height < 520 else { continue }
-                var texts: [String] = []
-                var accepts: [(AXUIElement, String)] = []
-                func walk(_ el: AXUIElement, _ depth: Int) {
-                    guard depth < 30, texts.count < 120 else { return }
-                    let role = attr(el, kAXRoleAttribute) ?? ""
-                    let label = [attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute), attr(el, kAXValueAttribute)]
-                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
-                    if !label.isEmpty { texts.append(label) }
-                    if role.contains("Button"), label.lowercased().hasPrefix("accept") || label.lowercased().contains("answer") {
-                        accepts.append((el, label))
-                    }
-                    var children: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &children) == .success,
-                          let kids = children as? [AXUIElement] else { return }
-                    for k in kids { walk(k, depth + 1) }
+                if isTeams, !(size.width > 0 && size.width < 800 && size.height < 520) { continue }
+                if isBanner {
+                    var texts: [String] = []
+                    collect(window, into: &texts, accepts: nil, depth: 0)
+                    guard texts.joined(separator: " ").localizedCaseInsensitiveContains("teams") else { continue }
                 }
-                walk(window, 0)
-                if let best = accepts.first(where: { $0.1.lowercased().contains("video") }) ?? accepts.first {
-                    return IncomingCall(accept: best.0, label: best.1, texts: texts)
-                }
+                result.append((window, bid))
+            }
+        }
+        return result
+    }
+
+    private static func collect(_ el: AXUIElement, into texts: inout [String], accepts: UnsafeMutablePointer<[(AXUIElement, String)]>?, depth: Int) {
+        guard depth < 30, texts.count < 120 else { return }
+        let role = attr(el, kAXRoleAttribute) ?? ""
+        let label = [attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute), attr(el, kAXValueAttribute)]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+        if !label.isEmpty { texts.append(label) }
+        if let accepts, role.contains("Button") || role == "AXGroup" && label.lowercased().hasPrefix("join") {
+            let l = label.lowercased()
+            if l.hasPrefix("accept") || l.contains("answer") || l == "join" || l.hasPrefix("join ") { accepts.pointee.append((el, label)) }
+        }
+        // Notification banners keep their action buttons in AXActions as well.
+        var children: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &children) == .success,
+              let kids = children as? [AXUIElement] else { return }
+        for k in kids { collect(k, into: &texts, accepts: accepts, depth: depth + 1) }
+    }
+
+    static func incomingCall(_ platform: MeetingPlatform) -> IncomingCall? {
+        for (window, _) in popupWindows(platform) {
+            var texts: [String] = []
+            var accepts: [(AXUIElement, String)] = []
+            collect(window, into: &texts, accepts: &accepts, depth: 0)
+            if let best = accepts.first(where: { $0.1.lowercased().contains("video") }) ?? accepts.first {
+                return IncomingCall(accept: best.0, label: best.1, texts: texts, isMeeting: best.1.lowercased().hasPrefix("join"))
             }
         }
         return nil
     }
 
     /// Is any small window of the app on screen (a notification / incoming-call toast)?
+    /// Cheap check (window list only): a small Teams window or a notification banner is on screen.
+    static func popupShowing(_ platform: MeetingPlatform) -> Bool { smallWindowShowing(platform) }
+
     private static func smallWindowShowing(_ platform: MeetingPlatform) -> Bool {
         let prefix = platform.bundleIDs.first ?? "-"
-        let pids = Set(NSWorkspace.shared.runningApplications.filter { ($0.bundleIdentifier ?? "").hasPrefix(prefix) }.map(\.processIdentifier))
+        let pids = Set(NSWorkspace.shared.runningApplications.filter {
+            ($0.bundleIdentifier ?? "").hasPrefix(prefix) || $0.bundleIdentifier == "com.apple.notificationcenterui"
+        }.map(\.processIdentifier))
         guard !pids.isEmpty, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
         return list.contains { w in
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
@@ -92,6 +127,14 @@ enum MeetingJoiner {
             let width = b["Width"] ?? 0, height = b["Height"] ?? 0
             return width > 200 && width < 800 && height > 60 && height < 520
         }
+    }
+
+    /// Presses "Join now" on a pre-join screen, if one is showing.
+    static func pressJoinNow(_ platform: MeetingPlatform) -> Bool {
+        for app in NSWorkspace.shared.runningApplications where platform.bundleIDs.contains(app.bundleIdentifier ?? "") {
+            if pressButton(in: app.processIdentifier, titles: ["Join now", "Join"]) != nil { return true }
+        }
+        return false
     }
 
     static func press(_ el: AXUIElement) -> Bool { AXUIElementPerformAction(el, kAXPressAction as CFString) == .success }

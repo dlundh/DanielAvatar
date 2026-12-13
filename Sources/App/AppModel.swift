@@ -526,9 +526,20 @@ final class AppModel: ObservableObject {
     private var lastCallSeen = Date.distantPast
     private var lastAnswered = Date.distantPast
 
+    private var lastPopupLog = ""
+
     private func checkIncomingCall() {
         guard settings.answerCalls, !meetingAgent.isActive, Date().timeIntervalSince(lastAnswered) > 20,
-              MeetingJoiner.hasAccessibility, let call = MeetingJoiner.incomingCall(.teams) else { return }
+              MeetingJoiner.hasAccessibility else { return }
+        guard MeetingJoiner.popupShowing(.teams) else { return }
+        // Note what Teams shows (call toasts, "meeting started" banners) so the matching can be tuned.
+        let popups = MeetingJoiner.teamsPopups(.teams)
+        let summary = popups.joined(separator: " | ")
+        if !summary.isEmpty, summary != lastPopupLog {
+            lastPopupLog = summary
+            Diagnostics.log("[meeting] Teams popup: \(summary.prefix(300))")
+        }
+        guard !popups.isEmpty, let call = MeetingJoiner.incomingCall(.teams) else { return }
         let allowed = (settings.answerCallsFrom.isEmpty ? settings.ownerName : settings.answerCallsFrom)
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { $0.count >= 3 }
         let shown = call.texts.joined(separator: " · ")
@@ -541,8 +552,17 @@ final class AppModel: ObservableObject {
         }
         lastAnswered = Date()
         if MeetingJoiner.press(call.accept) {
-            Diagnostics.log("[meeting] Answered a call from you (“\(call.label)”): the avatar will step in")
+            Diagnostics.log("[meeting] \(call.isMeeting ? "Joining a meeting you started" : "Answered a call from you") (“\(call.label)”): the avatar will step in")
             startedByCamera = true   // it ends with the call, like a meeting you chose the camera in
+            if call.isMeeting {
+                // A meeting opens on Teams' pre-join screen first: press "Join now" there.
+                Task { @MainActor in
+                    for _ in 0..<20 {
+                        try? await Task.sleep(for: .seconds(1))
+                        if MeetingJoiner.pressJoinNow(.teams) { Diagnostics.log("[meeting] Pressed “Join now”"); break }
+                    }
+                }
+            }
         } else {
             Diagnostics.log("[meeting] Couldn't press “\(call.label)” to answer the call")
         }
