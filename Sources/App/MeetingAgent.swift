@@ -316,6 +316,9 @@ final class MeetingAgent: ObservableObject {
         await summarize()
         claude?.stop()
         claude = nil
+        activity = ""
+        thinking = ""
+        app.leftMeetingWindow = AppModel.openMeetingWindowTitle()
         phase = .ended
     }
 

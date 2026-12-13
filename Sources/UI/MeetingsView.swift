@@ -32,6 +32,15 @@ struct MeetingsView: View {
                     Text("Start or join a meeting in Teams yourself, then press this: the avatar joins in with its face and voice.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                HStack {
+                    Toggle("Take over Teams meetings joined on this Mac with the account", isOn: $app.settings.autoTakeOverMeetings)
+                        .help("When a Teams meeting window opens on this Mac (Join clicked in Teams), the avatar steps in within a few seconds.")
+                    TextField("avatar's Teams sign-in email", text: $app.settings.avatarTeamsAccount).frame(width: 240)
+                }
+                if app.settings.autoTakeOverMeetings, app.settings.avatarTeamsAccount.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Text("No account set: any Teams meeting window on this Mac is taken over — including ones you join yourself with another account.")
+                        .font(.caption).foregroundStyle(.orange)
+                }
                 Toggle("Join every meeting that has a link automatically", isOn: $app.settings.autoJoinByDefault)
                 HStack {
                     Text("Also join invites that mention")

@@ -55,6 +55,10 @@ struct AppSettings: Codable, Equatable {
     var replyFreelyOneOnOne = true
     /// Say a short hello after joining (when the AI disclosure line isn't being said instead).
     var greetOnJoin = true
+    /// When a Teams meeting opens on this Mac (joined in Teams itself), the avatar takes it over.
+    var autoTakeOverMeetings = true
+    /// The Teams account the avatar uses on this Mac (as shown in Teams' window titles). Blank = any meeting window.
+    var avatarTeamsAccount = ""
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
         case addressed, smart, questions, conversational
         var id: String { rawValue }

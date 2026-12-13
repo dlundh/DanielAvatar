@@ -137,7 +137,7 @@ final class AppModel: ObservableObject {
             if self.engine.isInstalled { _ = await self.engine.ensureRunning() }
             await self.knowledge.reindexAll()
         }
-        scheduler = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        scheduler = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkAutoJoin() }
         }
     }
@@ -444,7 +444,40 @@ final class AppModel: ObservableObject {
 
     private var joinedIDs: Set<String> = []
 
+    /// The title of a Teams meeting window that's open on this Mac right now (nil if none).
+    /// Teams' own views are titled "Chat | …", "Calendar | …"; a meeting window is titled after the meeting.
+    static func openMeetingWindowTitle(_ platform: MeetingPlatform = .teams) -> String? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let views: Set<String> = ["chat", "calendar", "activity", "teams", "meet", "calls", "files", "apps", "people", "copilot",
+                                  "communities", "onedrive", "microsoft teams", "settings", "assignments", "help", ""]
+        let pids = Set(NSWorkspace.shared.runningApplications.filter { platform.bundleIDs.contains($0.bundleIdentifier ?? "") }.map(\.processIdentifier))
+        for w in list {
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  let title = w[kCGWindowName as String] as? String, !title.isEmpty,
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat], (b["Width"] ?? 0) > 400, (b["Height"] ?? 0) > 300 else { continue }
+            let head = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""
+            if !views.contains(head) { return title }
+        }
+        return nil
+    }
+
+    /// A meeting you left: don't take it over again while its window is still open.
+    var leftMeetingWindow: String?
+
     private func checkAutoJoin() async {
+        // A Teams meeting opened on this Mac (you joined it in Teams): take it over.
+        if !meetingAgent.isActive, settings.autoTakeOverMeetings {
+            let open = Self.openMeetingWindowTitle()
+            if open == nil { leftMeetingWindow = nil }
+            // Only meetings on the avatar's own Teams account (the window title names the account), never yours.
+            let account = settings.avatarTeamsAccount.trimmingCharacters(in: .whitespaces).lowercased()
+            if let title = open, title != leftMeetingWindow, account.isEmpty || title.lowercased().contains(account) {
+                Diagnostics.log("[meeting] Teams meeting window opened (“\(title)”): taking it over")
+                let name = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+                await joinCurrentMeeting(.teams, title: name)
+                return
+            }
+        }
         guard !meetingAgent.isActive else {
             if let m = meetingAgent.meeting, Date() > m.end.addingTimeInterval(120), meetingAgent.phase == .live {
                 await meetingAgent.leave()   // the meeting ran long past its end time
