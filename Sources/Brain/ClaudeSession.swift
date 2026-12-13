@@ -12,6 +12,9 @@ final class ClaudeSession: @unchecked Sendable {
         var allowedTools: [String] = []
         /// Extra tools to hide: connectors the avatar shouldn't use, and write tools of the ones it can.
         var disallowedTools: [String] = []
+        /// The avatar answers questions and never changes anything. Work sessions (tasks) may edit code.
+        var readOnly = true
+        var extraArgs: [String] = []
         var workingDirectory: URL = Paths.workspace
     }
 
@@ -67,7 +70,10 @@ final class ClaudeSession: @unchecked Sendable {
         for d in o.addDirs { args += ["--add-dir", d] }
         if !o.allowedTools.isEmpty { args += ["--allowedTools", o.allowedTools.joined(separator: ",")] }
         // The avatar answers questions; it never changes files or runs commands.
-        args += ["--disallowedTools", (["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "KillShell"] + o.disallowedTools).joined(separator: ",")]
+        let base = o.readOnly ? ["Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "KillShell"] : []
+        let deny = base + o.disallowedTools
+        if !deny.isEmpty { args += ["--disallowedTools", deny.joined(separator: ",")] }
+        args += o.extraArgs
         p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = Paths.toolPATH

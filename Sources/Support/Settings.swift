@@ -37,16 +37,21 @@ struct AppSettings: Codable, Equatable {
     var autoJoinByDefault = false
     var discloseByDefault = true
     var disclosureLine = "Hi everyone, this is Daniel's AI assistant joining on his behalf. Daniel is following along and can step in."
-    var respondPolicy: RespondPolicy = .addressed
+    var respondPolicy: RespondPolicy = .smart
+    /// Meetings whose title or invite contains this word are joined automatically (e.g. "avatar").
+    var autoJoinKeyword = "avatar"
+    /// Work asked for in meetings starts right away (on a new local branch, never pushed); off (default) = you approve each one.
+    var startTasksAutomatically = false
     var monitorLocally = true
     var joinLeadSeconds = 45
     var icsFeeds: [String] = []
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
-        case addressed, questions, conversational
+        case addressed, smart, questions, conversational
         var id: String { rawValue }
         var label: String {
             switch self {
             case .addressed: return "Only when addressed by name"
+            case .smart: return "When addressed, or to answer an open question it knows (recommended)"
             case .questions: return "When addressed or asked a question"
             case .conversational: return "Like a normal participant"
             }

@@ -31,6 +31,7 @@ enum FastBrain {
         let rule: String
         switch policy {
         case .addressed: rule = "Respond only if the latest remark is addressed to \(owner) (by name or clearly directed at them)."
+        case .smart: rule = "Respond if the latest remark is addressed to \(owner), or is an open question to the whole group that nobody else has answered."
         case .questions: rule = "Respond if the latest remark is addressed to \(owner) or asks a question the group expects \(owner) to answer."
         case .conversational: rule = "Respond when a normal engaged participant would; stay quiet during side conversations."
         }
@@ -48,6 +49,7 @@ enum FastBrain {
         let named = owner.split(separator: " ").contains { lower.contains($0.lowercased()) }
         switch policy {
         case .addressed: return named
+        case .smart: return named || latest.contains("?")
         case .questions: return named || latest.contains("?")
         case .conversational: return named || latest.contains("?") || latest.split(separator: " ").count > 25
         }

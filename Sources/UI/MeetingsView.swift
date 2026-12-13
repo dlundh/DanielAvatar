@@ -20,7 +20,21 @@ struct MeetingsView: View {
                     }
                     .disabled(MeetingLink.find(in: [pasted]) == nil || agent.isActive)
                 }
+                HStack {
+                    Button { openConsole(); Task { await app.joinCurrentMeeting(.teams) } } label: {
+                        Label("Take over the Teams meeting open now", systemImage: "person.crop.square.badge.video")
+                    }
+                    .disabled(agent.isActive)
+                    Text("Start or join a meeting in Teams yourself, then press this: the avatar joins in with its face and voice.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Join every meeting that has a link automatically", isOn: $app.settings.autoJoinByDefault)
+                HStack {
+                    Text("Also join invites that mention")
+                    TextField("keyword", text: $app.settings.autoJoinKeyword).frame(width: 120)
+                    Text("in the title or description").foregroundStyle(.secondary)
+                }
+                Toggle("Start work asked for in meetings right away (new local branch, never pushed)", isOn: $app.settings.startTasksAutomatically)
                 Toggle("Disclose that it's an AI stand-in by default", isOn: $app.settings.discloseByDefault)
             } header: { Text("Join") }
 

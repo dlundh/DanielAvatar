@@ -19,6 +19,8 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.faceLab)
                 .environmentObject(app.training)
                 .environmentObject(app.performance)
+                .environmentObject(app.tasks)
+                .environmentObject(app.history)
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
                 .task { await app.onLaunch() }
@@ -34,6 +36,8 @@ struct DanielAvatarApp: App {
                 // danielavatar://talk?text=Hello — send a message from Shortcuts, scripts or tests.
                 .handlesExternalEvents(preferring: ["*"], allowing: ["*"])   // reuse this window for danielavatar:// links
                 .onOpenURL { url in
+                    // danielavatar://join-now — take over the Teams meeting that's open on this Mac.
+                    if url.host == "join-now" { Task { await app.joinCurrentMeeting() }; return }
                     guard url.host == "talk", let text = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                         .queryItems?.first(where: { $0.name == "text" })?.value else { return }
                     app.talk.send(text)
@@ -49,7 +53,7 @@ struct DanielAvatarApp: App {
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case talk = "Talk", meetings = "Meetings", console = "Live Console", knowledge = "Knowledge", avatar = "Avatar & Voice", training = "Training", persona = "Persona", setup = "Setup"
+    case talk = "Talk", meetings = "Meetings", console = "Live Console", knowledge = "Knowledge", avatar = "Avatar & Voice", training = "Training", tasks = "Tasks", history = "History", persona = "Persona", setup = "Setup"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -59,6 +63,8 @@ enum AppSection: String, CaseIterable, Identifiable {
         case .knowledge: return "books.vertical"
         case .avatar: return "person.crop.square.badge.camera"
         case .training: return "figure.wave"
+        case .tasks: return "hammer"
+        case .history: return "clock.arrow.circlepath"
         case .persona: return "person.text.rectangle"
         case .setup: return "checklist"
         }
@@ -77,6 +83,7 @@ struct RootView: View {
                     Label(s.rawValue, systemImage: s.icon)
                     Spacer()
                     if s == .training { LearningBadge() }
+                    if s == .tasks { TasksBadge() }
                     if s == .console, agent.isActive {
                         Circle().fill(.red).frame(width: 8, height: 8)
                     }
@@ -98,6 +105,8 @@ struct RootView: View {
                 case .knowledge: KnowledgeView()
                 case .avatar: AvatarVoiceView()
                 case .training: TrainingView()
+                case .tasks: TasksView()
+                case .history: HistoryView()
                 case .persona: PersonaView()
                 case .setup: SetupView()
                 }

@@ -37,6 +37,17 @@ final class MeetingAgent: ObservableObject {
 
     /// Reads the shared screen (boards, names) for context about whose turn it is.
     let watcher = ScreenWatcher()
+    /// Notes the avatar takes as the meeting goes (on-device), shown in the console and kept in the history.
+    @Published private(set) var liveNotes: [String] = []
+    private var notedUpTo = 0
+    private var lastNoteAt = Date()
+    private var startedAt = Date()
+    /// Whether the invite and lookups made the meeting's purpose clear; if not, it asks politely once.
+    private var purposeKnown = true
+    private var askedForContext = false
+    private var lastHeardAt = Date()
+    private var openQuestionTask: Task<Void, Never>?
+    private var startedTasks: [String] = []
     private var lastAvatarTurn = Date.distantPast
     private var platform: MeetingPlatform?
     private var muteTask: Task<Void, Never>?
@@ -60,8 +71,17 @@ final class MeetingAgent: ObservableObject {
 
     // MARK: lifecycle
 
-    func join(_ m: UpcomingMeeting, disclose: Bool) async {
+    /// Joins a meeting. With `alreadyOpen`, the meeting is already running in that app on this Mac (you started it):
+    /// nothing is opened or clicked, the avatar just takes over the call.
+    func join(_ m: UpcomingMeeting, disclose: Bool, alreadyOpen: MeetingPlatform? = nil) async {
         guard !isActive else { return }
+        liveNotes = []
+        notedUpTo = 0
+        lastNoteAt = Date()
+        startedAt = Date()
+        purposeKnown = true
+        askedForContext = false
+        startedTasks = []
         meeting = m
         self.disclose = disclose
         transcript = []
@@ -104,15 +124,20 @@ final class MeetingAgent: ObservableObject {
         if !VirtualCameraFeeder.isInstalled { warn("DanielAvatar Camera isn't installed, so the meeting will show your normal camera.") }
         app.avatar.setBadge(disclose ? "AI stand-in for \(settings.ownerName)" : nil)
 
-        // 3. Brief (in the background; the avatar can join meanwhile).
+        // 3. Brief (in the background; the avatar can join meanwhile): everything the invite and your sources say.
         if let s = claude {
             Task { @MainActor in
                 let text = try? await s.complete("""
-                Before the meeting starts: look through the knowledge sources and connected tools for anything relevant to \
-                "\(m.title)" and its participants. Reply with a short private brief for yourself (max 8 lines): context, likely topics, \
-                open items, and facts you may need. This brief is NOT spoken.
+                Before the meeting (nothing here is spoken): read the invite above — title "\(m.title)", description, participants — \
+                and look through the knowledge sources and connected tools (tickets, docs, recent work) for anything related. \
+                Write a short private brief for yourself (max 10 lines): what this meeting is most likely about, agenda, who's who, \
+                open items and facts you may need, and what \(settings.ownerName) could contribute. \
+                End with exactly one line: PURPOSE: CLEAR or PURPOSE: UNCLEAR (unclear when there's no description and nothing related).
                 """)
-                if let text, self.isActive { self.brief = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                guard let text, self.isActive else { return }
+                self.purposeKnown = !text.contains("PURPOSE: UNCLEAR")
+                self.brief = text.replacingOccurrences(of: #"\n?PURPOSE: (UN)?CLEAR\s*$"#, with: "", options: .regularExpression)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
 
@@ -136,7 +161,12 @@ final class MeetingAgent: ObservableObject {
 
         // 4. Join.
         phase = .joining
-        if let link = m.link {
+        if let p = alreadyOpen {
+            platform = p
+            log("Taking over the \(p.label) meeting that's already open.")
+            await startCapture(p)
+            if settings.muteWhenNotSpeaking { ensureMuted(retries: 3) }
+        } else if let link = m.link {
             platform = link.platform
             await MeetingJoiner.join(link) { [weak self] msg in self?.log(msg) }
             await startCapture(link.platform)
@@ -155,6 +185,57 @@ final class MeetingAgent: ObservableObject {
             try? await Task.sleep(for: .seconds(5))
             speak(settings.disclosureLine, record: true)
         }
+        startBackgroundWork()
+    }
+
+    /// Note-taking, and (once, politely, at a pause) asking what the meeting is about when that isn't clear.
+    private func startBackgroundWork() {
+        Task { @MainActor in
+            while self.phase == .live {
+                try? await Task.sleep(for: .seconds(5))
+                guard self.phase == .live else { break }
+                await self.takeNotesIfDue()
+                self.askForContextIfNeeded()
+                self.announceIfQuiet()
+            }
+        }
+    }
+
+    private func takeNotesIfDue(force: Bool = false) async {
+        let heard = transcript.enumerated().filter { $0.offset >= notedUpTo && $0.element.speaker != .system }
+        guard !heard.isEmpty, force || heard.count >= 8 || (Date().timeIntervalSince(lastNoteAt) > 120 && heard.count >= 2) else { return }
+        notedUpTo = transcript.count
+        lastNoteAt = Date()
+        let chunk = heard.map { "\(label($0.element.speaker)): \($0.element.text)" }.joined(separator: "\n")
+        let note = await FastBrain.quickSummary(chunk, instruction: """
+        You take concise meeting notes for \(app.settings.ownerName). Summarize this part of the conversation in 1-3 short bullet points \
+        (facts, decisions, questions, who will do what). No preamble; start each bullet with "- ".
+        """)
+        let lines = (note ?? "").split(separator: "\n").map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "-•* ").union(.whitespaces)) }.filter { !$0.isEmpty }
+        if lines.isEmpty, note == nil { liveNotes.append(String(chunk.prefix(240))) } else { liveNotes += lines }
+    }
+
+    /// A task finished during the meeting: mention it at the next pause (never over someone).
+    private var pendingAnnouncements: [String] = []
+
+    func taskFinished(_ t: WorkTasks.Item) {
+        guard phase == .live else { return }
+        let first = t.result.split(whereSeparator: { ".!?\n".contains($0) }).first.map(String.init) ?? ""
+        pendingAnnouncements.append("Quick update on \(t.title): \(first.prefix(160)).\(t.branch.map { " It's on branch \($0) for \(app.settings.ownerFirstName) to review." } ?? "")")
+    }
+
+    private func announceIfQuiet() {
+        guard !pendingAnnouncements.isEmpty, !takenOver, !paused, answering == nil, !app.pipeline.isSpeaking,
+              Date().timeIntervalSince(lastHeardAt) > 4 else { return }
+        speak(pendingAnnouncements.removeFirst(), record: true)
+    }
+
+    private func askForContextIfNeeded() {
+        guard !purposeKnown, !askedForContext, !takenOver, !paused, answering == nil, !app.pipeline.isSpeaking,
+              Date().timeIntervalSince(startedAt) > 20, Date().timeIntervalSince(startedAt) < 240,
+              Date().timeIntervalSince(lastHeardAt) > 5 else { return }
+        askedForContext = true
+        speak("Before we get going, could someone give me a quick one-line overview of what we're covering today? I'm taking notes for \(app.settings.ownerFirstName).", record: true)
     }
 
     private func startCapture(_ platform: MeetingPlatform) async {
@@ -203,21 +284,40 @@ final class MeetingAgent: ObservableObject {
     }
 
     private func summarize() async {
-        guard let claude, let meeting, transcript.contains(where: { $0.speaker == .participants }) else { return }
-        thinking = "Writing the meeting summary…"
-        let text = (try? await claude.complete("""
-        The meeting is over. Write a summary for \(app.settings.ownerName) in markdown: what was discussed, decisions, \
-        action items (who / what / when), anything you said or promised on their behalf, and what they should follow up on.
-        """)) ?? ""
-        thinking = ""
-        guard !text.isEmpty else { return }
-        summary = text
+        guard let meeting else { return }
+        await takeNotesIfDue(force: true)
+        var record = MeetingRecord(id: meeting.id, title: meeting.title, start: startedAt, end: Date(), attendees: meeting.attendees,
+                                   invite: meeting.notes, brief: brief, notes: liveNotes,
+                                   transcript: transcript.map { .init(time: $0.time, speaker: label($0.speaker), text: $0.text) })
+        record.tasks = startedTasks
+        record.saidForYou = transcript.filter { $0.speaker == .avatar }.map(\.text)
+        if let claude, transcript.contains(where: { $0.speaker == .participants }) {
+            thinking = "Writing the meeting summary…"
+            let text = (try? await claude.complete("""
+            The meeting is over. For \(app.settings.ownerName), who may not have attended, reply with JSON only (no markdown fence):
+            {"executive_summary": "3-5 sentences", "highlights": ["…"], "decisions": ["…"], "action_items": ["who: what (when)"], \
+            "open_questions": ["…"], "said_for_owner": ["what you said or promised on their behalf"]}
+            """)) ?? ""
+            thinking = ""
+            if let start = text.firstIndex(of: "{"), let end = text.lastIndex(of: "}"),
+               let obj = (try? JSONSerialization.jsonObject(with: Data(text[start...end].utf8))) as? [String: Any] {
+                record.executiveSummary = obj["executive_summary"] as? String ?? ""
+                record.highlights = obj["highlights"] as? [String] ?? []
+                record.decisions = obj["decisions"] as? [String] ?? []
+                record.actionItems = obj["action_items"] as? [String] ?? []
+                record.openQuestions = obj["open_questions"] as? [String] ?? []
+                if let said = obj["said_for_owner"] as? [String], !said.isEmpty { record.saidForYou = said }
+            } else if !text.isEmpty {
+                record.executiveSummary = text
+            }
+        }
+        summary = record.executiveSummary.isEmpty ? liveNotes.joined(separator: "\n") : record.executiveSummary
+        app.history.save(record)
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd HHmm"
         let safe = meeting.title.components(separatedBy: CharacterSet.alphanumerics.union(.whitespaces).inverted).joined()
         let url = Paths.meetings.appendingPathComponent("\(f.string(from: meeting.start)) \(safe).md")
-        let full = "# \(meeting.title)\n\n\(text)\n\n## Transcript\n\n" + transcript.map { "**\(label($0.speaker))**: \($0.text)" }.joined(separator: "\n\n")
-        try? full.write(to: url, atomically: true, encoding: .utf8)
+        try? MeetingHistory.markdown(record).write(to: url, atomically: true, encoding: .utf8)
         summaryFile = url
     }
 
@@ -229,6 +329,9 @@ final class MeetingAgent: ObservableObject {
         guard phase == .live else { return }
         transcript.append(TranscriptLine(speaker: .participants, text: text))
         unsent.append(text)
+        lastHeardAt = Date()
+        openQuestionTask?.cancel()   // someone spoke: any pending open question has been picked up (or moved on)
+        if askedForContext, !purposeKnown, text.split(separator: " ").count >= 6 { purposeKnown = true }
         // Someone started talking over the avatar: let them have the floor.
         if app.pipeline.isSpeaking, text.split(separator: " ").count >= 4 { app.pipeline.silence() }
         guard !takenOver, !paused, answering == nil else { return }
@@ -287,7 +390,27 @@ final class MeetingAgent: ObservableObject {
             } else if followUp {
                 respond = true
                 turnStatus = "A follow-up question to what you just said: answering."
-            } else if s.respondPolicy != .addressed, !screenSaysOther,
+            } else if s.respondPolicy == .smart, latest.contains("?") || Addressing.isQuestion(latest), !addressesSomeoneElse(latest) {
+                // An open question to the group: give others the first chance; answer only if nobody does
+                // and only if it actually knows (Claude replies [SILENT] otherwise).
+                turnStatus = "An open question: waiting a moment to see if someone else answers."
+                openQuestionTask?.cancel()
+                openQuestionTask = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(3.5))
+                    guard !Task.isCancelled, self.phase == .live, !self.takenOver, !self.paused, self.answering == nil,
+                          !self.app.pipeline.isSpeaking else { return }
+                    self.turnStatus = "Nobody picked up the open question: answering if it knows."
+                    self.lastAvatarTurn = Date()
+                    self.answering = Task { @MainActor in
+                        await self.answer(with: claude, instruction: """
+                        The last remark is an open question to the group and nobody has answered it. Answer briefly only if you're confident \
+                        and it genuinely helps (from the brief, the knowledge sources or what was said); otherwise reply [SILENT].
+                        """)
+                        self.answering = nil
+                    }
+                }
+                return
+            } else if s.respondPolicy != .addressed, s.respondPolicy != .smart, !screenSaysOther,
                       let d = s.useFastBrain ? await FastBrain.decide(owner: s.ownerName, policy: s.respondPolicy, recent: recentTranscript, latest: latest) : nil {
                 respond = d.shouldRespond
                 if respond { turnStatus = "Joining the conversation (your “speak up” setting)." }
@@ -297,6 +420,18 @@ final class MeetingAgent: ObservableObject {
         ambiguousRemark = nil
         lastAvatarTurn = Date()
         await answer(with: claude, instruction: standup ? standupInstruction : nil)
+    }
+
+    /// True if the remark is directed at another participant by name ("Sarah, what do you think?").
+    private func addressesSomeoneElse(_ text: String) -> Bool {
+        let first = app.settings.ownerFirstName.lowercased()
+        let names = (meeting?.attendees ?? []).compactMap { a -> String? in
+            let n = a.split(separator: "@").first.map(String.init) ?? a
+            let f = n.split(whereSeparator: { $0 == " " || $0 == "." }).first.map { String($0).lowercased() }
+            return f.flatMap { $0.count >= 3 && $0 != first ? $0 : nil }
+        }
+        let lower = " " + text.lowercased() + " "
+        return names.contains { lower.contains(" \($0)") }
     }
 
     /// You confirmed that an ambiguous "Daniel" was meant for you.
@@ -381,6 +516,10 @@ final class MeetingAgent: ObservableObject {
             ownerNotes.removeAll()
         }
         if let instruction { prompt += "\n\n\(instruction)" }
+        let work = app.tasks.progressBrief
+        if !work.isEmpty {
+            prompt += "\n\n(Private — work you're doing for \(app.settings.ownerName); explain it when asked, plainly and briefly:\n\(work))"
+        }
         let hints = await app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "))
         if !hints.isEmpty { prompt += "\n\n<knowledge_hints>\n\(hints)\n</knowledge_hints>" }
 
@@ -388,6 +527,7 @@ final class MeetingAgent: ObservableObject {
         var full = ""
         var splitter = SentenceSplitter()
         var silent = false
+        var taskPart = false
         do {
             for try await piece in claude.ask(prompt) {
                 if Task.isCancelled { break }
@@ -395,15 +535,40 @@ final class MeetingAgent: ObservableObject {
                 thinking = full
                 if full.trimmingCharacters(in: .whitespaces).hasPrefix("[SILENT") { silent = true; continue }
                 if silent || holdForApproval { continue }
+                // Everything from a [TASK: …] line on is for the app, not the meeting.
+                if full.contains("[TASK") { taskPart = true }
+                if taskPart { continue }
                 for sentence in splitter.push(piece) { app.pipeline.say(sentence) }
             }
-            if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush() { app.pipeline.say(rest) }
+            if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush(), !rest.contains("[TASK") { app.pipeline.say(rest) }
         } catch {
             warn("Claude: \(error.localizedDescription)")
         }
         thinking = ""
         activity = ""
-        let said = full.trimmingCharacters(in: .whitespacesAndNewlines)
+        var said = full.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Directions for work already under way go straight to that task's session.
+        while let r = said.range(of: #"\[TASK-NOTE:\s*([^|\]]+)\|\s*([^\]]+)\]"#, options: .regularExpression) {
+            let inner = said[r].dropFirst(11).dropLast()
+            let parts = inner.split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2, let t = app.tasks.find(matching: parts[0]) {
+                app.tasks.reply(t.id, "Direction from the meeting: \(parts[1])")
+                log("Passed the direction on to “\(t.title)”.")
+            }
+            said = said.replacingCharacters(in: r, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // Work requested of you: start it (or queue it for approval) and keep a note of it.
+        if let r = said.range(of: #"\[TASK:\s*([^|\]]+)\|\s*([^\]]+)\]"#, options: .regularExpression) {
+            let inner = said[r].dropFirst(6).dropLast()
+            let parts = inner.split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            if parts.count == 2 {
+                let item = app.tasks.propose(title: parts[0], request: parts[1], source: "“\(meeting?.title ?? "Meeting")”",
+                                             autoStart: app.settings.startTasksAutomatically)
+                startedTasks.append(item.title)
+                log(app.settings.startTasksAutomatically ? "Started working on “\(item.title)” (see Tasks)." : "Task “\(item.title)” is waiting for your approval in Tasks.")
+            }
+            said = said.replacingCharacters(in: r, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !silent, !said.isEmpty, !said.hasPrefix("[SILENT") else { return }
         if holdForApproval { drafts.append(said) } else { transcript.append(TranscriptLine(speaker: .avatar, text: BodyLanguage.stripForDisplay(said))) }
     }

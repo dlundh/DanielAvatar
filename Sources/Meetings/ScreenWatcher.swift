@@ -137,6 +137,13 @@ enum Addressing: Equatable {
         return .notNamed
     }
 
+    /// Speech recognition often drops the question mark: recognise a question by how it starts.
+    static func isQuestion(_ text: String) -> Bool {
+        let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.range(of: #"^(so |and |but |okay |ok |um |uh )?(what|why|how|when|where|who|which|whose|can|could|would|should|do|does|did|is|are|was|were|will|has|have|any|anyone|does anyone|did anyone)\b"#,
+                       options: .regularExpression) != nil
+    }
+
     /// Phrases that hand someone the floor in a stand-up.
     static func handsOverTurn(_ text: String) -> Bool {
         text.lowercased().range(of: #"\b(your turn|you're up|you are up|go ahead|over to you|what about you|how about you|next up|you next|take it away|floor is yours|update|yesterday|today|blocker|blockers|blocked|anything new|how's it going|how is it going|where are we|where are you|status|what have you got|what's new|over to)\b"#,

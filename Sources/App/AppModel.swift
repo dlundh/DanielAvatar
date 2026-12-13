@@ -25,6 +25,8 @@ final class AppModel: ObservableObject {
     let faceLab = FaceLab()
     let training = TrainingStudio()
     let performance = PerformanceMonitor()
+    let tasks = WorkTasks()
+    let history = MeetingHistory()
     let avatar = AvatarEngine()
     let camera = VirtualCameraFeeder()
     let cameraInstaller = CameraExtensionInstaller()
@@ -70,6 +72,8 @@ final class AppModel: ObservableObject {
         training.engine = engine
         performance.app = self
         performance.start()
+        tasks.app = self
+        tasks.onFinished = { [weak self] t in self?.meetingAgent.taskFinished(t) }
         // Every time the motion library is rebuilt (new recordings learned), see what improved.
         progressWatch = training.$library.dropFirst().removeDuplicates().sink { [weak self] _ in
             Task { @MainActor in self?.refreshProgress() }
@@ -394,7 +398,28 @@ final class AppModel: ObservableObject {
         if let data = try? JSONEncoder().encode(AutoJoinState(ids: autoJoin, disclose: discloseOverride)) { try? data.write(to: autoJoinFile) }
     }
 
-    func isAutoJoin(_ m: UpcomingMeeting) -> Bool { autoJoin.contains(m.id) || (settings.autoJoinByDefault && m.link != nil) }
+    func isAutoJoin(_ m: UpcomingMeeting) -> Bool {
+        autoJoin.contains(m.id) || (settings.autoJoinByDefault && m.link != nil) || hasAutoJoinKeyword(m)
+    }
+
+    /// An invite that mentions the keyword (e.g. "avatar" in the title or description) is joined automatically.
+    func hasAutoJoinKeyword(_ m: UpcomingMeeting) -> Bool {
+        let k = settings.autoJoinKeyword.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !k.isEmpty, m.link != nil else { return false }
+        let pattern = "\\b" + NSRegularExpression.escapedPattern(for: k) + "\\b"
+        return (m.title + " " + m.notes).lowercased().range(of: pattern, options: .regularExpression) != nil
+    }
+
+    /// Takes over a meeting you already started in Teams (or Zoom) on this Mac.
+    func joinCurrentMeeting(_ platform: MeetingPlatform = .teams, title: String = "") async {
+        let m = UpcomingMeeting(id: "now-\(Int(Date().timeIntervalSince1970))", title: title.isEmpty ? "Meeting started on this Mac" : title,
+                                start: Date(), end: Date().addingTimeInterval(3600), calendar: platform.label, attendees: [], notes: "",
+                                link: nil, source: "This Mac")
+        // If it matches an event on the calendar, use the invite for context.
+        let now = Date()
+        let event = calendar.meetings.first { $0.start.addingTimeInterval(-600) <= now && now < $0.end && $0.link?.platform == platform }
+        await meetingAgent.join(event ?? m, disclose: settings.discloseByDefault, alreadyOpen: platform)
+    }
 
     private var joinedIDs: Set<String> = []
 

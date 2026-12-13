@@ -48,6 +48,16 @@ struct ConsoleView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     transcriptView
+                    if !agent.liveNotes.isEmpty {
+                        Divider()
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Notes so far").font(.headline)
+                                ForEach(Array(agent.liveNotes.enumerated()), id: \.offset) { _, n in Text("• \(n)").font(.callout).textSelection(.enabled) }
+                            }.padding()
+                        }
+                        .frame(maxHeight: 180)
+                    }
                     if !agent.brief.isEmpty || !agent.summary.isEmpty {
                         Divider()
                         ScrollView {
