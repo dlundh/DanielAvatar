@@ -95,11 +95,29 @@ final class TalkSession: ObservableObject {
     }
 
     /// Share of the recognized words that the avatar itself said recently.
+    /// How much of an utterance is the avatar's own recent speech heard back: the share of its words that are
+    /// part of a *phrase* (same words in the same order) the avatar said in the last ~12 s. Common words on their
+    /// own ("I", "can", "you", "not sure") don't count — an echo repeats phrases, a person asking just shares words.
     private func echoShare(_ text: String) -> Double {
-        let all = Self.words(text)
-        guard !all.isEmpty else { return 0 }
-        let mine = avatarWords
-        return Double(all.filter(mine.contains).count) / Double(all.count)
+        let heard = Self.words(text)
+        guard !heard.isEmpty else { return 0 }
+        let recent = spoken.filter { $0.at > Date().addingTimeInterval(-12) }.map(\.words)
+        guard !recent.isEmpty else { return 0 }
+        // A short utterance that's a piece of something it just said ("sure", "sure thing") is an echo.
+        let joined = heard.joined(separator: " ")
+        if heard.count <= 3, recent.contains(where: { $0.joined(separator: " ").contains(joined) }) { return 1 }
+        let n = heard.count <= 5 ? 2 : 3
+        var grams = Set<String>()
+        for w in recent where w.count >= n {
+            for i in 0...(w.count - n) { grams.insert(w[i..<(i + n)].joined(separator: " ")) }
+        }
+        var covered = Array(repeating: false, count: heard.count)
+        if heard.count >= n {
+            for i in 0...(heard.count - n) where grams.contains(heard[i..<(i + n)].joined(separator: " ")) {
+                for j in i..<(i + n) { covered[j] = true }
+            }
+        }
+        return Double(covered.filter { $0 }.count) / Double(heard.count)
     }
 
     private func interruptForUser() {
@@ -122,7 +140,7 @@ final class TalkSession: ObservableObject {
         guard !all.isEmpty else { return }
         // Recognition finishes a moment after the sound, so look back several seconds, not just "while speaking".
         let recentlySpoke = avatarBusy || Date().timeIntervalSince(lastAvatarSpeech) < 8
-        if recentlySpoke, echoShare(text) >= 0.6 {
+        if recentlySpoke, echoShare(text) >= (app.listener.echoCancelling ? 0.75 : 0.6) {
             Diagnostics.log("Ignored its own voice: \(text.prefix(60))")
             return
         }
