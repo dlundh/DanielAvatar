@@ -30,6 +30,9 @@ final class MeetingAgent: ObservableObject {
     @Published var paused = false
     @Published private(set) var disclose = true
     @Published private(set) var warnings: [String] = []
+    /// Someone asked to see the work; waiting for the owner to approve (unless auto-approve is on).
+    struct ShareRequest: Equatable { var taskID: UUID; var title: String; var asked: String; var at = Date() }
+    @Published private(set) var shareRequest: ShareRequest?
     /// Why the avatar is (or isn't) speaking up right now, in plain words.
     @Published private(set) var turnStatus = "Listening. It speaks only when someone addresses you."
     /// A remark that used only your first name while someone else shares it, waiting for you to decide.
@@ -57,6 +60,8 @@ final class MeetingAgent: ObservableObject {
     private let capture = MeetingCapture()
     private let passthrough = Passthrough()
     private var previousInput: AudioDeviceID?
+    /// False once the meeting's mic button proved unreachable; the avatar then relies on you leaving the meeting unmuted.
+    private var muteControl = true
     private var unsent: [String] = []
     private var ownerNotes: [String] = []
     private var answering: Task<Void, Never>?
@@ -93,6 +98,7 @@ final class MeetingAgent: ObservableObject {
         ownerNotes = []
         takenOver = false
         phase = .preparing
+        muteControl = true
         app.talk.stopSpeaking()
         if app.talk.handsFree { app.talk.toggleHandsFree() }
         log("Preparing for “\(m.title)”.")
@@ -112,6 +118,7 @@ final class MeetingAgent: ObservableObject {
         // 2. Audio routing: avatar voice → virtual microphone; meeting apps set to "Default" mic hear it.
         if let vmic = AudioDevices.find(settings.virtualMicName, output: true) ?? AudioDevices.find("BlackHole", output: true) {
             previousInput = AudioDevices.defaultInput
+            AudioDevices.rememberMicBeforeMeeting(previousInput!)
             if let inDev = AudioDevices.find(vmic.name, output: false) { AudioDevices.setDefaultInput(inDev.id) }
             app.pipeline.echoOut = nil   // meetings speak through the virtual microphone
             app.pipeline.primary.setDevice(vmic.id)
@@ -267,6 +274,9 @@ final class MeetingAgent: ObservableObject {
         app.listener.stop()
         await capture.stop()
         if takenOver { passthrough.stop(); takenOver = false }
+        app.workShare.stop()
+        shareRequest = nil
+        shareTimeout?.cancel()
         restoreAudio()
         app.avatar.setBadge(nil)
         log("Left the meeting.")
@@ -276,9 +286,13 @@ final class MeetingAgent: ObservableObject {
         phase = .ended
     }
 
+    /// Called when the app quits mid-meeting, so the Mac doesn't keep the virtual mic as its microphone.
+    func restoreAudioOnQuit() { if isActive { restoreAudio() } }
+
     private func restoreAudio() {
         if let prev = previousInput { AudioDevices.setDefaultInput(prev) }
         previousInput = nil
+        AudioDevices.forgetMicBeforeMeeting()
         app.pipeline.monitorEnabled = false
         app.pipeline.primary.setDevice(nil)
     }
@@ -489,15 +503,23 @@ final class MeetingAgent: ObservableObject {
                 }
                 try? await Task.sleep(for: .seconds(3))
             }
-            self.warn("Couldn't find the meeting's mute button; the virtual mic stays silent when the avatar isn't talking.")
+            self.muteControl = false
+            if !MeetingJoiner.hasAccessibility {
+                self.warn("DanielAvatar doesn't have Accessibility permission, so it can't unmute itself. Unmute the meeting yourself (Setup → Accessibility to fix) — its mic carries silence until the avatar speaks.")
+            } else {
+                MeetingJoiner.dumpButtons(platform)
+                self.warn("Couldn't find the meeting's mic button, so the avatar can't unmute itself. Unmute the meeting yourself — its mic carries silence until the avatar speaks.")
+            }
         }
     }
 
     private func speakingChanged(_ speaking: Bool) {
-        guard app.settings.muteWhenNotSpeaking, let platform, !takenOver else { return }
+        guard app.settings.muteWhenNotSpeaking, muteControl, let platform, !takenOver else { return }
         muteTask?.cancel()
         if speaking {
-            MeetingJoiner.setMuted(false, platform: platform)
+            if !MeetingJoiner.setMuted(false, platform: platform) {
+                warn("The avatar is speaking but couldn't unmute the meeting. Unmute it yourself so people can hear it.")
+            }
         } else {
             // Stay unmuted through short pauses between sentences.
             muteTask = Task { @MainActor in
@@ -520,6 +542,11 @@ final class MeetingAgent: ObservableObject {
         if !work.isEmpty {
             prompt += "\n\n(Private — work you're doing for \(app.settings.ownerName); explain it when asked, plainly and briefly:\n\(work))"
         }
+        if app.workShare.isSharing {
+            prompt += "\n\n(You're currently showing the work view of “\(app.workShare.taskTitle)” — \(app.workShare.showing). Talk people through it if asked; add [STOP-SHARE] on its own last line if they want it stopped.)"
+        } else if let req = shareRequest {
+            prompt += "\n\n(You asked \(app.settings.ownerFirstName) whether you may show the work on “\(req.title)”; no answer yet.)"
+        }
         let hints = await app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "))
         if !hints.isEmpty { prompt += "\n\n<knowledge_hints>\n\(hints)\n</knowledge_hints>" }
 
@@ -536,11 +563,11 @@ final class MeetingAgent: ObservableObject {
                 if full.trimmingCharacters(in: .whitespaces).hasPrefix("[SILENT") { silent = true; continue }
                 if silent || holdForApproval { continue }
                 // Everything from a [TASK: …] line on is for the app, not the meeting.
-                if full.contains("[TASK") { taskPart = true }
+                if full.contains("[TASK") || full.contains("[SHARE") || full.contains("[STOP-SHARE") { taskPart = true }
                 if taskPart { continue }
                 for sentence in splitter.push(piece) { app.pipeline.say(sentence) }
             }
-            if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush(), !rest.contains("[TASK") { app.pipeline.say(rest) }
+            if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush(), !rest.contains("[TASK"), !rest.contains("[SHARE"), !rest.contains("[STOP-SHARE") { app.pipeline.say(rest) }
         } catch {
             warn("Claude: \(error.localizedDescription)")
         }
@@ -569,8 +596,93 @@ final class MeetingAgent: ObservableObject {
             }
             said = said.replacingCharacters(in: r, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
+        // Showing the work: only ever the task's own work view, and only once the owner says yes (or pre-approved it).
+        if let r = said.range(of: #"\[STOP-SHARE\]"#, options: .regularExpression) {
+            stopShare(reason: "asked in the meeting")
+            said = said.replacingCharacters(in: r, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let r = said.range(of: #"\[SHARE:\s*([^\]]*)\]"#, options: .regularExpression) {
+            let title = String(said[r].dropFirst(7).dropLast()).trimmingCharacters(in: .whitespaces)
+            let asked = transcript.last(where: { $0.speaker != .system && $0.speaker != .avatar })?.text ?? "Someone asked to see the work."
+            requestShare(title: title, asked: asked)
+            said = said.replacingCharacters(in: r, with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !silent, !said.isEmpty, !said.hasPrefix("[SILENT") else { return }
         if holdForApproval { drafts.append(said) } else { transcript.append(TranscriptLine(speaker: .avatar, text: BodyLanguage.stripForDisplay(said))) }
+    }
+
+    // MARK: sharing the work view
+
+    private var shareTimeout: Task<Void, Never>?
+
+    private func requestShare(title: String, asked: String) {
+        let candidates = app.tasks.items.filter { $0.state == .running || $0.state == .done }
+        guard let item = (title.isEmpty ? nil : app.tasks.find(matching: title)) ?? app.tasks.running.first ?? candidates.first else {
+            pendingAnnouncements.insert("Actually, there's no work in progress I can show right now.", at: 0)
+            log("Asked to share the work, but no task is running.")
+            return
+        }
+        if app.workShare.taskID == item.id { return }
+        if app.settings.autoApproveWorkShare {
+            log("Sharing the work view of “\(item.title)” (pre-approved in Meetings settings).")
+            Task { await app.workShare.start(item, approvedBy: "pre-approved by \(app.settings.ownerFirstName)") }
+            return
+        }
+        shareRequest = ShareRequest(taskID: item.id, title: item.title, asked: asked)
+        log("Asked you whether to share the work view of “\(item.title)”. Approve or decline above.")
+        app.shareNotifications.ask(title: "Share your work view?",
+                                   body: "In “\(meeting?.title ?? "the meeting")”: “\(asked.prefix(120))” — the avatar would show “\(item.title)” (only that task's editor window).")
+        shareTimeout?.cancel()
+        shareTimeout = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(180))
+            guard !Task.isCancelled, self.shareRequest?.taskID == item.id else { return }
+            self.shareRequest = nil
+            self.app.shareNotifications.clear()
+            self.log("No answer about sharing within 3 minutes — not sharing.")
+            self.pendingAnnouncements.append("I didn't hear back from \(self.app.settings.ownerFirstName) about sharing, so I'll hold off on showing the screen for now.")
+        }
+    }
+
+    /// Owner said yes (button in the console, or the notification).
+    func approveShare() {
+        guard let req = shareRequest, let item = app.tasks.items.first(where: { $0.id == req.taskID }) else { return }
+        shareRequest = nil
+        shareTimeout?.cancel()
+        app.shareNotifications.clear()
+        log("You approved sharing “\(item.title)”.")
+        Task { @MainActor in
+            await app.workShare.start(item, approvedBy: "approved by \(app.settings.ownerFirstName)")
+            if phase == .live {
+                pendingAnnouncements.insert("Okay, you should see what I'm working on now — \(app.workShare.showing).", at: 0)
+                announceIfQuiet()
+            }
+        }
+    }
+
+    func declineShare() {
+        guard shareRequest != nil else { return }
+        shareRequest = nil
+        shareTimeout?.cancel()
+        app.shareNotifications.clear()
+        log("You declined sharing.")
+        if phase == .live {
+            pendingAnnouncements.insert("\(app.settings.ownerFirstName) would rather I don't share the screen right now, but I'm happy to describe where things are.", at: 0)
+            announceIfQuiet()
+        }
+    }
+
+    /// Owner starts sharing a task directly (that's the approval).
+    func shareNow(_ item: WorkTasks.Item) {
+        shareRequest = nil
+        shareTimeout?.cancel()
+        Task { await app.workShare.start(item, approvedBy: "shared by \(app.settings.ownerFirstName)") }
+        log("Sharing the work view of “\(item.title)”.")
+    }
+
+    func stopShare(reason: String) {
+        guard app.workShare.isSharing else { return }
+        app.workShare.stop()
+        log("Stopped sharing (\(reason)).")
     }
 
     // MARK: owner controls
@@ -636,6 +748,7 @@ final class MeetingAgent: ObservableObject {
     /// Owner steps in: real camera and mic go through the virtual devices; the avatar goes quiet but keeps listening.
     func takeOver() {
         stopTalking()
+        stopShare(reason: "you took over")
         takenOver = true
         app.avatar.setBadge(nil)
         let out = app.pipeline.primary
@@ -659,7 +772,10 @@ final class MeetingAgent: ObservableObject {
         if record { transcript.append(TranscriptLine(speaker: .avatar, text: text)) }
     }
 
-    private func log(_ s: String) { transcript.append(TranscriptLine(speaker: .system, text: s)) }
+    private func log(_ s: String) {
+        transcript.append(TranscriptLine(speaker: .system, text: s))
+        Diagnostics.log("[meeting] \(s)")
+    }
     private func warn(_ s: String) { warnings.append(s); log("⚠️ \(s)") }
 
     func label(_ s: TranscriptLine.Speaker) -> String {

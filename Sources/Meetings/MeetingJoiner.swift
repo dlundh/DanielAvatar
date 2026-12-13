@@ -72,19 +72,22 @@ enum MeetingJoiner {
     private static func isUnmuteLabel(_ name: String) -> Bool {
         let l = name.lowercased()
         return l.hasPrefix("unmute") || l.contains("turn on microphone") || l.contains("unmute")
+            || l.hasSuffix(" off") || l.contains("is off") || l.hasSuffix("muted") || l.contains("muted,") || l.contains(", muted")
     }
 
     private static func findMicButton(_ pid: pid_t) -> (AXUIElement, String)? {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        exposeWebContent(app)
         var windows: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
               let list = windows as? [AXUIElement] else { return nil }
         // Teams: "Mute (⌘+Shift+M)" / "Unmute (⌘+Shift+M)"; Zoom: "Mute audio" / "Unmute audio";
         // Meet: "Turn off microphone (⌘ + d)" / "Turn on microphone (⌘ + d)".
+        // New Teams labels it "Mic" with "Mute mic"/"Unmute mic" or "Microphone, on/off" in its description.
         let match: (String) -> Bool = { name in
             let l = name.lowercased().trimmingCharacters(in: .whitespaces)
             return l.hasPrefix("mute") || l.hasPrefix("unmute") || l.hasPrefix("turn off microphone") || l.hasPrefix("turn on microphone")
+                || l.hasPrefix("mic") && (l.contains("mute") || l.contains(" on") || l.contains(" off") || l.contains("muted"))
         }
         for window in list { if let hit = findMatching(window, match: match, depth: 0) { return hit } }
         return nil
@@ -109,7 +112,7 @@ enum MeetingJoiner {
 
     private static func pressButton(in pid: pid_t, titles: [String]) -> String? {
         let app = AXUIElementCreateApplication(pid)
-        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)   // exposes web content in Chromium
+        exposeWebContent(app)
         var windows: CFTypeRef?
         guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
               let list = windows as? [AXUIElement] else { return nil }
@@ -136,6 +139,41 @@ enum MeetingJoiner {
               let kids = children as? [AXUIElement] else { return nil }
         for k in kids { if let hit = findButton(k, wanted: wanted, depth: depth + 1) { return hit } }
         return nil
+    }
+
+    /// Web-based meeting apps (new Teams, Electron, Chromium) only build their accessibility tree when asked.
+    private static func exposeWebContent(_ app: AXUIElement) {
+        AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+    }
+
+    /// Writes the meeting app's button labels to the diagnostics log, to fix the mic-button match when it fails.
+    static func dumpButtons(_ platform: MeetingPlatform) {
+        for running in NSWorkspace.shared.runningApplications where platform.bundleIDs.contains(running.bundleIdentifier ?? "") {
+            let app = AXUIElementCreateApplication(running.processIdentifier)
+            exposeWebContent(app)
+            var windows: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
+                  let list = windows as? [AXUIElement] else {
+                Diagnostics.log("[meeting] \(running.localizedName ?? "app"): no windows readable via Accessibility"); continue
+            }
+            var labels: [String] = []
+            func walk(_ el: AXUIElement, _ depth: Int) {
+                guard depth < 45, labels.count < 80 else { return }
+                let role = attr(el, kAXRoleAttribute) ?? ""
+                if role.contains("Button") || role == "AXCheckBox" {
+                    let parts = [attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute), attr(el, kAXHelpAttribute)]
+                        .compactMap { $0 }.filter { !$0.isEmpty }
+                    if !parts.isEmpty { labels.append("\(role):" + parts.joined(separator: "|")) }
+                }
+                var children: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &children) == .success,
+                      let kids = children as? [AXUIElement] else { return }
+                for k in kids { walk(k, depth + 1) }
+            }
+            for w in list { walk(w, 0) }
+            Diagnostics.log("[meeting] \(running.localizedName ?? "app") buttons (\(list.count) windows): " + labels.joined(separator: " ; "))
+        }
     }
 
     private static func attr(_ el: AXUIElement, _ name: String) -> String? {

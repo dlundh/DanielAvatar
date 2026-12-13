@@ -35,6 +35,8 @@ struct MeetingsView: View {
                     Text("in the title or description").foregroundStyle(.secondary)
                 }
                 Toggle("Start work asked for in meetings right away (new local branch, never pushed)", isOn: $app.settings.startTasksAutomatically)
+                Toggle("Show the work when someone asks, without asking me first", isOn: $app.settings.autoApproveWorkShare)
+                    .help("Off: you approve each request (Live Console or the notification). Either way only that task's editor window or activity log is shown — never the rest of your screen.")
                 Toggle("Disclose that it's an AI stand-in by default", isOn: $app.settings.discloseByDefault)
             } header: { Text("Join") }
 

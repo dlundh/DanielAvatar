@@ -53,6 +53,8 @@ final class ClaudeSession: @unchecked Sendable {
     var onInit: (([String]) -> Void)?
     /// Text of tool results (to learn reusable facts like a Jira site id).
     var onToolResult: ((String) -> Void)?
+    /// Each tool call with its input (e.g. Edit with file_path), from the finished assistant message.
+    var onToolInput: ((String, [String: Any]) -> Void)?
 
     var isRunning: Bool { process?.isRunning == true }
 
@@ -237,6 +239,12 @@ final class ClaudeSession: @unchecked Sendable {
                 if !turn.discard { turn.handler(.text(" ")) }
             }
         case "assistant":
+            if let onToolInput, (obj["parent_tool_use_id"] as? String) == nil,
+               let message = obj["message"] as? [String: Any], let content = message["content"] as? [[String: Any]] {
+                for block in content where block["type"] as? String == "tool_use" {
+                    if let n = block["name"] as? String { onToolInput(n, block["input"] as? [String: Any] ?? [:]) }
+                }
+            }
             guard !turn.sawPartial, (obj["parent_tool_use_id"] as? String) == nil,
                   let message = obj["message"] as? [String: Any], let content = message["content"] as? [[String: Any]] else { return }
             for block in content {

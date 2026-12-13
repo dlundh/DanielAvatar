@@ -42,6 +42,8 @@ struct AppSettings: Codable, Equatable {
     var autoJoinKeyword = "avatar"
     /// Work asked for in meetings starts right away (on a new local branch, never pushed); off (default) = you approve each one.
     var startTasksAutomatically = false
+    /// When someone in a meeting asks to see the work: share the task's work view right away (on), or ask you first (off, default).
+    var autoApproveWorkShare = false
     var monitorLocally = true
     var joinLeadSeconds = 45
     var icsFeeds: [String] = []

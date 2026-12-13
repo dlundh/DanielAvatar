@@ -38,6 +38,29 @@ enum AudioDevices {
     static var defaultInput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultInputDevice) }
     static var defaultOutput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultOutputDevice) }
 
+    // Crash safety: the Mac's microphone before a meeting switched it to the virtual mic, kept on disk
+    // so a quit, crash or restart mid-meeting can put it back on the next launch.
+    private static let savedMicKey = "micBeforeMeeting"
+    static func rememberMicBeforeMeeting(_ id: AudioDeviceID) {
+        if let d = all().first(where: { $0.id == id }) { UserDefaults.standard.set(d.uid, forKey: savedMicKey) }
+    }
+    static func forgetMicBeforeMeeting() { UserDefaults.standard.removeObject(forKey: savedMicKey) }
+
+    /// At launch (no meeting running): if the Mac's microphone is still the virtual mic, switch it back.
+    static func repairDefaultMicIfStuck(virtualName: String) {
+        let current = all().first(where: { $0.id == defaultInput })
+        guard let current, current.name.localizedCaseInsensitiveContains(virtualName) || current.name.localizedCaseInsensitiveContains("BlackHole") else {
+            forgetMicBeforeMeeting(); return
+        }
+        let saved = UserDefaults.standard.string(forKey: savedMicKey).flatMap { uid in all().first(where: { $0.uid == uid && $0.inputs > 0 }) }
+        let fallback = all().first(where: { $0.inputs > 0 && $0.name.localizedCaseInsensitiveContains("MacBook") })
+            ?? all().first(where: { $0.inputs > 0 && !$0.name.localizedCaseInsensitiveContains("BlackHole") })
+        if let target = saved ?? fallback, setDefaultInput(target.id) {
+            Diagnostics.log("The Mac's microphone was left on \(current.name) after a meeting; switched it back to \(target.name)")
+        }
+        forgetMicBeforeMeeting()
+    }
+
     @discardableResult
     static func setDefaultInput(_ id: AudioDeviceID) -> Bool {
         var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice, mScope: kAudioObjectPropertyScopeGlobal,

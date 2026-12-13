@@ -15,7 +15,7 @@ final class AvatarEngine: @unchecked Sendable {
         var duration: TimeInterval { Double(envelope.count) / 30 }
     }
 
-    enum Mode { case avatar, passthrough }
+    enum Mode { case avatar, passthrough, work }
 
     let puppet = PuppetRenderer()
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
@@ -32,6 +32,9 @@ final class AvatarEngine: @unchecked Sendable {
     private var cachedBackground: CIImage?
     private var passthroughFrame: CIImage?
     private var mode: Mode = .avatar
+    /// Work view (a task's editor window or activity log), with the avatar as a small picture-in-picture.
+    private var workFrame: CIImage?
+    private var workCaption: CIImage?
     private let t0 = CACurrentMediaTime()
     private var hasPortrait = false
     private var initials = "D"
@@ -126,6 +129,11 @@ final class AvatarEngine: @unchecked Sendable {
     }
 
     func setMode(_ m: Mode) { lock.lock(); mode = m; lock.unlock() }
+    func setWork(frame: CIImage?) { lock.lock(); workFrame = frame; lock.unlock() }
+    func setWork(frame: CIImage?, caption: String?) {
+        let cap = caption.flatMap { Self.badgeImage($0) }
+        lock.lock(); workFrame = frame; workCaption = cap; lock.unlock()
+    }
     func pushPassthrough(_ image: CIImage) { lock.lock(); passthroughFrame = image; lock.unlock() }
 
     func attachPreview(_ layer: CALayer) { lock.lock(); previewLayers.add(layer); lock.unlock() }
@@ -169,6 +177,7 @@ final class AvatarEngine: @unchecked Sendable {
         let seg = segment
         let idle = idleFrames, idleRate = idleFPS
         let currentMode = mode, pass = passthroughFrame
+        let work = workFrame, workCap = workCaption
         let badgeImage = badge
         let portraitSet = hasPortrait
         let liveStream = live
@@ -221,7 +230,36 @@ final class AvatarEngine: @unchecked Sendable {
             if subject == nil { subject = puppet.frame(at: t, mouth: mouth, speaking: speaking) }
         }
         guard let subject else { return }
+        if currentMode == .work {
+            renderCanvas(composeWork(work, caption: workCap, face: compose(subject, badge: nil, fill: false)), badge: badgeImage)
+            return
+        }
         renderCanvas(compose(subject, badge: nil, fill: currentMode == .passthrough), badge: badgeImage)
+    }
+
+    /// The shared work fills the frame; the avatar stays visible in the bottom-right corner.
+    private func composeWork(_ work: CIImage?, caption: CIImage?, face: CIImage) -> CIImage {
+        let W = CGFloat(AvatarShared.width), H = CGFloat(AvatarShared.height)
+        let canvasRect = CGRect(x: 0, y: 0, width: W, height: H)
+        var out = CIImage(color: CIColor(red: 0.07, green: 0.08, blue: 0.10)).cropped(to: canvasRect)
+        if let work {
+            let ext = work.extent
+            let scale = min(W / ext.width, H / ext.height)
+            let fitted = work.transformed(by: CGAffineTransform(translationX: -ext.minX, y: -ext.minY).concatenating(CGAffineTransform(scaleX: scale, y: scale)))
+            out = fitted.transformed(by: CGAffineTransform(translationX: (W - fitted.extent.width) / 2, y: (H - fitted.extent.height) / 2))
+                .composited(over: out).cropped(to: canvasRect)
+        }
+        // Picture-in-picture: the centre square of the avatar frame.
+        let side: CGFloat = 220, margin: CGFloat = 20
+        let square = face.cropped(to: CGRect(x: (W - H) / 2, y: 0, width: H, height: H))
+        let pip = square.transformed(by: CGAffineTransform(translationX: -(W - H) / 2, y: 0).concatenating(CGAffineTransform(scaleX: side / H, y: side / H)))
+        let origin = CGPoint(x: W - side - margin, y: margin)
+        let frame = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: 0.55)).cropped(to: CGRect(x: origin.x - 2, y: origin.y - 2, width: side + 4, height: side + 4))
+        out = pip.transformed(by: CGAffineTransform(translationX: origin.x, y: origin.y)).composited(over: frame.composited(over: out))
+        if let caption {
+            out = caption.transformed(by: CGAffineTransform(translationX: 24, y: H - caption.extent.height - 20)).composited(over: out)
+        }
+        return out.cropped(to: canvasRect)
     }
 
     private func renderCanvas(_ image: CIImage, badge: CIImage?) {

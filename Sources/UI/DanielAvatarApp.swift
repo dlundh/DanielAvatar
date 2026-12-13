@@ -20,6 +20,7 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.training)
                 .environmentObject(app.performance)
                 .environmentObject(app.tasks)
+                .environmentObject(app.workShare)
                 .environmentObject(app.history)
                 .environmentObject(app.listener)
                 .frame(minWidth: 1060, minHeight: 700)
@@ -42,7 +43,7 @@ struct DanielAvatarApp: App {
                         .queryItems?.first(where: { $0.name == "text" })?.value else { return }
                     app.talk.send(text)
                 }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.engine.stop() }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in app.meetingAgent.restoreAudioOnQuit(); app.engine.stop() }
         }
         .handlesExternalEvents(matching: ["*"])
         .windowToolbarStyle(.unified)

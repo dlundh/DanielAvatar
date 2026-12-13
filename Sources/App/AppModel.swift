@@ -28,6 +28,8 @@ final class AppModel: ObservableObject {
     let training = TrainingStudio()
     let performance = PerformanceMonitor()
     let tasks = WorkTasks()
+    let workShare = WorkShare()
+    let shareNotifications = ShareNotifications()
     let history = MeetingHistory()
     let avatar = AvatarEngine()
     let camera = VirtualCameraFeeder()
@@ -44,6 +46,7 @@ final class AppModel: ObservableObject {
 
     init() {
         settings = AppSettings.load()
+        AudioDevices.repairDefaultMicIfStuck(virtualName: settings.virtualMicName)
         // Chatterbox Turbo is 2-3x faster than the original model at the same quality.
         if settings.cloneModel == "mlx-community/chatterbox-fp16" { settings.cloneModel = "mlx-community/chatterbox-turbo-8bit" }
         voice.engine = engine
@@ -78,6 +81,14 @@ final class AppModel: ObservableObject {
         performance.start()
         tasks.app = self
         tasks.onFinished = { [weak self] t in self?.meetingAgent.taskFinished(t) }
+        workShare.avatar = avatar
+        workShare.tasks = tasks
+        tasks.onFocus = { [weak self] t in self?.workShare.follow(t) }
+        shareNotifications.install()
+        shareNotifications.onAnswer = { [weak self] ok in
+            guard let self else { return }
+            if ok { self.meetingAgent.approveShare() } else { self.meetingAgent.declineShare() }
+        }
         // Every time the motion library is rebuilt (new recordings learned), see what improved.
         progressWatch = training.$library.dropFirst().removeDuplicates().sink { [weak self] _ in
             Task { @MainActor in self?.refreshProgress() }

@@ -34,6 +34,8 @@ final class WorkTasks: ObservableObject {
         var branch: String?               // reported by the session ("BRANCH: …")
         var repoPath: String?             // where that branch lives ("REPO: …")
         var prURL: String?
+        var currentFile: String?          // the file it's editing or reading now (for the shared work view)
+        var currentLine: Int?
     }
 
     @Published private(set) var items: [Item] = []
@@ -79,6 +81,12 @@ final class WorkTasks: ObservableObject {
         if let repo = app.knowledge.readableDirectories.first { opts.workingDirectory = URL(fileURLWithPath: repo) }
         if let rig = Self.rigWorkRoot { opts.addDirs.append(rig) }
         s.onToolActivity = { [weak self] name in Task { @MainActor in self?.append(id, AppModel.describeTool(name) + " (\(name))", tool: true) } }
+        s.onToolInput = { [weak self] name, input in
+            guard ["Edit", "MultiEdit", "Write", "Read", "NotebookEdit"].contains(name),
+                  let path = (input["file_path"] ?? input["notebook_path"]) as? String else { return }
+            let line = Self.firstChangedLine(path: path, input: input)
+            Task { @MainActor in self?.focus(id, file: path, line: line, editing: name != "Read") }
+        }
         do { try s.start(opts) } catch {
             items[i].state = .failed
             items[i].result = error.localizedDescription
@@ -207,6 +215,34 @@ final class WorkTasks: ObservableObject {
     }
 
     // MARK: private
+
+    /// Told when a task moves to another file (the shared work view follows it).
+    var onFocus: ((Item) -> Void)?
+
+    private func focus(_ id: UUID, file: String, line: Int?, editing: Bool) {
+        guard let i = items.firstIndex(where: { $0.id == id }) else { return }
+        // Reading another file shouldn't pull the view away from a file being edited moments ago.
+        if !editing, items[i].currentFile != nil, let last = lastEditAt[id], Date().timeIntervalSince(last) < 20 { return }
+        if editing { lastEditAt[id] = Date() }
+        items[i].currentFile = file
+        items[i].currentLine = line
+        onFocus?(items[i])
+    }
+    private var lastEditAt: [UUID: Date] = [:]
+
+    /// Where in the file an edit lands, so the editor can scroll there.
+    nonisolated private static func firstChangedLine(path: String, input: [String: Any]) -> Int? {
+        if let offset = input["offset"] as? Int { return offset }
+        let old = (input["old_string"] as? String) ?? ((input["edits"] as? [[String: Any]])?.first?["old_string"] as? String)
+        guard let old, !old.isEmpty, let text = try? String(contentsOfFile: path, encoding: .utf8) else { return nil }
+        // After the edit the old text is gone; look for its first line, else for the new text.
+        let probe = String(old.split(separator: "\n").first ?? Substring(old))
+        let newer = (input["new_string"] as? String).map { String($0.split(separator: "\n").first ?? Substring($0)) }
+        for needle in [newer, probe].compactMap({ $0 }) where !needle.trimmingCharacters(in: .whitespaces).isEmpty {
+            if let r = text.range(of: needle) { return text[..<r.lowerBound].filter { $0 == "\n" }.count + 1 }
+        }
+        return nil
+    }
 
     private func append(_ id: UUID, _ text: String, tool: Bool = false) {
         guard let i = items.firstIndex(where: { $0.id == id }) else { return }

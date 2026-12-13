@@ -57,6 +57,8 @@ private struct StateDot: View {
 
 private struct TaskDetail: View {
     @EnvironmentObject var tasks: WorkTasks
+    @EnvironmentObject var share: WorkShare
+    @EnvironmentObject var agent: MeetingAgent
     let item: WorkTasks.Item
     @State private var reply = ""
 
@@ -74,6 +76,12 @@ private struct TaskDetail: View {
                 case .proposed:
                     Button("Start") { tasks.start(item.id) }.buttonStyle(.borderedProminent)
                 case .running:
+                    if share.taskID == item.id {
+                        Button { agent.stopShare(reason: "you stopped it") } label: { Label("Stop showing", systemImage: "rectangle.slash") }
+                    } else {
+                        Button { agent.shareNow(item) } label: { Label("Show work view", systemImage: "rectangle.on.rectangle") }
+                            .help("Puts this task's editor window (or activity log) in the avatar's camera, with the avatar in the corner")
+                    }
                     Button("Stop") { tasks.stop(item.id) }
                 default:
                     EmptyView()

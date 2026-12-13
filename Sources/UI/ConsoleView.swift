@@ -7,6 +7,7 @@ struct ConsoleView: View {
     @EnvironmentObject var agent: MeetingAgent
     @EnvironmentObject var pipeline: SpeechPipeline
     @EnvironmentObject var listener: SpeechListener
+    @EnvironmentObject var share: WorkShare
     @State private var note = ""
 
     var body: some View {
@@ -20,6 +21,7 @@ struct ConsoleView: View {
             HSplitView {
                 VStack(spacing: 10) {
                     header
+                    shareBanner
                     ZStack(alignment: .bottomTrailing) {
                         Group {
                             if let img = agent.monitorImage {
@@ -195,6 +197,33 @@ struct ConsoleView: View {
         case .avatar: return .teal
         case .owner: return .purple
         case .system: return .secondary
+        }
+    }
+
+    @ViewBuilder private var shareBanner: some View {
+        if let req = agent.shareRequest {
+            HStack(spacing: 10) {
+                Image(systemName: "rectangle.on.rectangle").font(.title2).foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Share the work view of “\(req.title)”?").font(.headline)
+                    Text("“\(req.asked.prefix(140))” — only that task's editor window or activity log is shown.")
+                        .font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Spacer()
+                Button("Not now") { agent.declineShare() }
+                Button("Share it") { agent.approveShare() }.buttonStyle(.borderedProminent)
+            }
+            .padding(10)
+            .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        } else if share.isSharing {
+            HStack(spacing: 10) {
+                Image(systemName: "dot.radiowaves.left.and.right").foregroundStyle(.red)
+                Text("Showing “\(share.taskTitle)” — \(share.showing)").font(.callout.weight(.medium))
+                Spacer()
+                Button("Stop sharing") { agent.stopShare(reason: "you stopped it") }
+            }
+            .padding(10)
+            .background(.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
         }
     }
 }
