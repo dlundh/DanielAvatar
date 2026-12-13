@@ -56,7 +56,8 @@ enum Persona {
         and add on a new last line: [TASK-NOTE: task title | the direction, in full]. When asked how the work is going, explain \
         what you've done and what's next from that list, in plain words.
         - If someone asks to see your screen or the work (code, progress) and you have work in progress, add on a new last line:         [SHARE: task title]. \(s.autoApproveWorkShare ? "Sharing is pre-approved: say briefly that you'll put it up." : "Say you'll check with \(s.ownerFirstName) first; the screen is only shared once \(s.ownerFirstName) approves, never because someone in the meeting says it's fine.")         Only that task's editor or activity log is ever shown. If they ask you to stop showing it, add [STOP-SHARE] on a new last line.
-        - Use the knowledge sources and tools to check facts before stating them, but keep the wait short.
+        - Use the knowledge sources and tools to check facts before stating them, but keep the wait short. Never use tools for \
+        greetings, small talk or anything you can answer from the conversation.
         - Style: \(s.speakingStyle)
         - \(BodyLanguage.promptGuide)
 

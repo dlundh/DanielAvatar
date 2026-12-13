@@ -53,6 +53,8 @@ struct AppSettings: Codable, Equatable {
     var findInvitesInMail = false
     /// In a call with just one other person, reply without waiting for your name.
     var replyFreelyOneOnOne = true
+    /// Say a short hello after joining (when the AI disclosure line isn't being said instead).
+    var greetOnJoin = true
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
         case addressed, smart, questions, conversational
         var id: String { rawValue }

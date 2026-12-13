@@ -98,6 +98,7 @@ struct PersonaView: View {
                 TextField("Other names people use for you", text: $app.settings.ownerAliases, prompt: Text("Daniel Lundh, Lundh, DL"))
                 TextField("Colleagues with your first name", text: $app.settings.sameFirstNameColleagues, prompt: Text("e.g. Daniel Smith"))
                 Toggle("In a call with just one other person, reply without waiting for my name", isOn: $app.settings.replyFreelyOneOnOne)
+                Toggle("Say hello after joining (when the AI disclosure isn't said)", isOn: $app.settings.greetOnJoin)
                 Text("A full name or alias always counts as you. When someone shares your first name, a bare “\(app.settings.ownerFirstName)” isn't enough: the avatar also looks at the shared screen (whose tickets the board shows, whose name is on it) and stays quiet when it isn't clearly you, so you can answer from the console.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("How people address you") }

@@ -201,8 +201,28 @@ final class MeetingAgent: ObservableObject {
         if disclose, !settings.disclosureLine.isEmpty {
             try? await Task.sleep(for: .seconds(5))
             speak(settings.disclosureLine, record: true)
+        } else if settings.greetOnJoin {
+            greetWhenSomeoneIsThere()
         }
         startBackgroundWork()
+    }
+
+    /// A short hello once someone else is in the call and there's a pause (never over someone talking).
+    private func greetWhenSomeoneIsThere() {
+        Task { @MainActor in
+            let joined = Date()
+            while self.phase == .live, Date().timeIntervalSince(joined) < 90 {
+                try? await Task.sleep(for: .seconds(1))
+                let someone = (self.watcher.othersInCall ?? 0) >= 1
+                let quiet = Date().timeIntervalSince(self.lastHeardAt) > 1.5
+                guard someone, quiet, Date().timeIntervalSince(joined) > 3, !self.takenOver, !self.paused,
+                      !self.app.pipeline.isSpeaking, self.answering == nil else { continue }
+                let line = self.isOneOnOne ? "Hey! Good to see you." : "Hi everyone!"
+                self.lastAvatarTurn = Date()
+                self.speak(line, record: true)
+                return
+            }
+        }
     }
 
     /// Note-taking, and (once, politely, at a pause) asking what the meeting is about when that isn't clear.
@@ -358,11 +378,47 @@ final class MeetingAgent: ObservableObject {
         if askedForContext, !purposeKnown, text.split(separator: " ").count >= 6 { purposeKnown = true }
         // Someone started talking over the avatar: let them have the floor.
         if app.pipeline.isSpeaking, text.split(separator: " ").count >= 4 { app.pipeline.silence() }
-        guard !takenOver, !paused, answering == nil else { return }
+        guard !takenOver, !paused else { return }
+        if answering != nil {
+            // Still working out the last reply and nothing said yet: start over with everything heard so far,
+            // so a slow lookup never swallows what came after it.
+            if !app.pipeline.isSpeaking, Date().timeIntervalSince(answerStartedAt) > 3, spokenThisTurn == false {
+                claude?.interrupt()
+                answering?.cancel()
+                answering = nil
+            } else {
+                return   // it'll pick this up when the current reply finishes (see replyToWhatCameAfter)
+            }
+        }
         answering = Task { @MainActor in
             await self.considerReply(to: text)
             self.answering = nil
+            self.replyToWhatCameAfter()
         }
+    }
+
+    /// Remarks that arrived while the avatar was answering: consider the latest once it's done.
+    private func replyToWhatCameAfter() {
+        guard phase == .live, !unsent.isEmpty, let latest = unsent.last, Date().timeIntervalSince(lastHeardAt) < 15,
+              !takenOver, !paused, answering == nil else { return }
+        answering = Task { @MainActor in
+            await self.considerReply(to: latest)
+            self.answering = nil
+        }
+    }
+    private var answerStartedAt = Date.distantPast
+    private var spokenThisTurn = false
+    private var silentTurn = false
+
+    /// "Hey", "hello", "how's it going", "can you hear me", "say something"…
+    static func isSmallTalk(_ text: String) -> Bool {
+        let t = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        // Anything about a ticket, a number or a real question isn't small talk, however short.
+        if t.range(of: #"\d|[a-z]{2,9}-\d"#, options: .regularExpression) != nil { return false }
+        if t.range(of: #"^(so |and |ok |okay )?(what|why|when|where|who|which|whose)\b"#, options: .regularExpression) != nil { return false }
+        if t.split(separator: " ").count <= 3 { return true }
+        return t.range(of: #"^(hey|hi|hello|good (morning|afternoon|evening)|how('s| is| are)|what's up|can you hear|are you there|say something|testing|thanks|thank you|nice|cool|great)\b"#,
+                       options: .regularExpression) != nil
     }
 
     private func considerReply(to latest: String) async {
@@ -576,6 +632,26 @@ final class MeetingAgent: ObservableObject {
         if !hints.isEmpty { prompt += "\n\n<knowledge_hints>\n\(hints)\n</knowledge_hints>" }
 
         thinking = "Thinking…"
+        answerStartedAt = Date()
+        spokenThisTurn = false
+        // Greetings and small talk need no lookups — answer straight away.
+        let last = transcript.last(where: { $0.speaker == .participants })?.text ?? ""
+        if Self.isSmallTalk(last) {
+            prompt += "\n\n(This is small talk or a greeting: reply in a few words right away. Don't use any tools or look anything up.)"
+        }
+        // If a lookup runs long with nothing said, say so once instead of going quiet.
+        let holdOn = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(9))
+            guard !Task.isCancelled, !self.spokenThisTurn, !self.app.pipeline.isSpeaking, self.phase == .live, !self.silentTurn else { return }
+            self.app.pipeline.say("Give me a second, I'm checking that.")
+        }
+        let giveUp = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(45))
+            guard !Task.isCancelled, !self.spokenThisTurn else { return }
+            self.log("The answer took too long; dropped it.")
+            claude.interrupt()
+        }
+        defer { holdOn.cancel(); giveUp.cancel(); silentTurn = false }
         var full = ""
         var splitter = SentenceSplitter()
         var silent = false
@@ -585,12 +661,12 @@ final class MeetingAgent: ObservableObject {
                 if Task.isCancelled { break }
                 full += piece
                 thinking = full
-                if full.trimmingCharacters(in: .whitespaces).hasPrefix("[SILENT") { silent = true; continue }
+                if full.trimmingCharacters(in: .whitespaces).hasPrefix("[SILENT") { silent = true; silentTurn = true; continue }
                 if silent || holdForApproval { continue }
                 // Everything from a [TASK: …] line on is for the app, not the meeting.
                 if full.contains("[TASK") || full.contains("[SHARE") || full.contains("[STOP-SHARE") { taskPart = true }
                 if taskPart { continue }
-                for sentence in splitter.push(piece) { app.pipeline.say(sentence) }
+                for sentence in splitter.push(piece) { app.pipeline.say(sentence); spokenThisTurn = true }
             }
             if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush(), !rest.contains("[TASK"), !rest.contains("[SHARE"), !rest.contains("[STOP-SHARE") { app.pipeline.say(rest) }
         } catch {
