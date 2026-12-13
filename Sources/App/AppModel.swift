@@ -122,6 +122,11 @@ final class AppModel: ObservableObject {
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()
         await refreshGitHub()
+        // An older DanielAvatar Camera can't tell when a meeting is showing it: update it (no approval needed).
+        if VirtualCameraFeeder.isInstalled, VirtualCameraFeeder.viewers == nil, Bundle.main.bundlePath.hasPrefix("/Applications") {
+            Diagnostics.log("Updating DanielAvatar Camera")
+            cameraInstaller.activate()
+        }
         if engine.isInstalled {
             await engine.start()
             if settings.voiceEngine == .cloned, let p = settings.voiceProfile {
@@ -464,20 +469,35 @@ final class AppModel: ObservableObject {
     /// A meeting you left: don't take it over again while its window is still open.
     var leftMeetingWindow: String?
 
-    private func checkAutoJoin() async {
-        // A Teams meeting opened on this Mac (you joined it in Teams): take it over.
-        if !meetingAgent.isActive, settings.autoTakeOverMeetings {
-            let open = Self.openMeetingWindowTitle()
-            if open == nil { leftMeetingWindow = nil }
-            // Only meetings on the avatar's own Teams account (the window title names the account), never yours.
-            let account = settings.avatarTeamsAccount.trimmingCharacters(in: .whitespaces).lowercased()
-            if let title = open, title != leftMeetingWindow, account.isEmpty || title.lowercased().contains(account) {
-                Diagnostics.log("[meeting] Teams meeting window opened (“\(title)”): taking it over")
-                let name = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
-                await joinCurrentMeeting(.teams, title: name)
-                return
-            }
+    // MARK: You choose the avatar by choosing its camera
+
+    /// The avatar steps into a meeting you're in when you pick "DanielAvatar Camera" in the meeting app,
+    /// and steps out when you switch back to your own camera. Nothing happens on its own otherwise.
+    private var cameraViewersSince = Date.distantPast
+    private var lastViewers = 0
+    private(set) var startedByCamera = false
+
+    private func checkAvatarCamera() {
+        guard settings.autoTakeOverMeetings, let viewers = VirtualCameraFeeder.viewers else { return }
+        if viewers != lastViewers { lastViewers = viewers; cameraViewersSince = Date() }
+        let steady = Date().timeIntervalSince(cameraViewersSince) >= 3
+        guard steady else { return }
+        if viewers == 0 { leftMeetingWindow = nil }
+        // After you press Leave in the avatar app, it stays out of that meeting until you pick the camera again.
+        if viewers > 0, !meetingAgent.isActive, let title = Self.openMeetingWindowTitle(), title != leftMeetingWindow {
+            Diagnostics.log("[meeting] DanielAvatar Camera chosen in “\(title)”: the avatar steps in")
+            startedByCamera = true
+            let name = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            Task { await joinCurrentMeeting(.teams, title: name) }
+        } else if viewers == 0, meetingAgent.isActive, startedByCamera {
+            Diagnostics.log("[meeting] Switched back to your own camera: the avatar steps out")
+            startedByCamera = false
+            Task { await meetingAgent.leave(pressLeave: false) }
         }
+    }
+
+    private func checkAutoJoin() async {
+        checkAvatarCamera()
         guard !meetingAgent.isActive else {
             if let m = meetingAgent.meeting, Date() > m.end.addingTimeInterval(120), meetingAgent.phase == .live {
                 await meetingAgent.leave()   // the meeting ran long past its end time

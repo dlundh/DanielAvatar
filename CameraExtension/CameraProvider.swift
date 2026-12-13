@@ -57,12 +57,17 @@ final class CameraDeviceSource: NSObject, CMIOExtensionDeviceSource {
         }
     }
 
-    var availableProperties: Set<CMIOExtensionProperty> { [.deviceTransportType, .deviceModel] }
+    static let viewersProperty = CMIOExtensionProperty(rawValue: AvatarShared.viewersProperty)
+    var availableProperties: Set<CMIOExtensionProperty> { [.deviceTransportType, .deviceModel, Self.viewersProperty] }
 
     func deviceProperties(forProperties properties: Set<CMIOExtensionProperty>) throws -> CMIOExtensionDeviceProperties {
         let props = CMIOExtensionDeviceProperties(dictionary: [:])
         if properties.contains(.deviceTransportType) { props.transportType = kIOAudioDeviceTransportTypeVirtual }
         if properties.contains(.deviceModel) { props.model = AvatarShared.cameraModel }
+        if properties.contains(Self.viewersProperty) {
+            let n = sourceClients   // a momentarily stale count is fine
+            props.setPropertyState(CMIOExtensionPropertyState(value: "\(n)" as NSString), forProperty: Self.viewersProperty)
+        }
         return props
     }
 

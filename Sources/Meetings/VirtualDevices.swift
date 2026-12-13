@@ -74,6 +74,20 @@ final class VirtualCameraFeeder: @unchecked Sendable {
         return ids
     }
 
+    /// How many apps are showing DanielAvatar Camera (nil if the installed camera is too old to say).
+    static var viewers: Int? {
+        guard let id = devices().first(where: { name(of: $0) == AvatarShared.cameraName }) else { return nil }
+        var addr = CMIOObjectPropertyAddress(mSelector: CMIOObjectPropertySelector(AvatarShared.viewersSelector),
+                                             mScope: CMIOObjectPropertyScope(kCMIOObjectPropertyScopeGlobal),
+                                             mElement: CMIOObjectPropertyElement(kCMIOObjectPropertyElementMain))
+        guard CMIOObjectHasProperty(id, &addr) else { return nil }
+        var value: Unmanaged<CFString>?
+        var used: UInt32 = 0
+        guard CMIOObjectGetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Unmanaged<CFString>?>.size), &used, &value) == noErr,
+              let value else { return nil }
+        return Int(value.takeRetainedValue() as String)
+    }
+
     private static func name(of id: CMIOObjectID) -> String? {
         var addr = address(Int(kCMIOObjectPropertyName))
         var name: Unmanaged<CFString>?

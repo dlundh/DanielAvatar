@@ -298,10 +298,11 @@ final class MeetingAgent: ObservableObject {
         }
     }
 
-    func leave() async {
+    /// `pressLeave: false` — the avatar steps out but you stay in the call (you switched back to your camera).
+    func leave(pressLeave: Bool = true) async {
         guard isActive else { return }
         phase = .ending
-        if let p = meeting?.link?.platform { MeetingJoiner.leave(p) }
+        if pressLeave, let p = meeting?.link?.platform { MeetingJoiner.leave(p) }
         answering?.cancel()
         app.pipeline.silence()
         app.listener.stop()
