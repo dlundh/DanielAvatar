@@ -497,7 +497,19 @@ final class AppModel: ObservableObject {
                 screenPermissionRequested = true
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
             }
-        case "ax": MeetingJoiner.requestAccessibility()
+        case "ax":
+            guard !MeetingJoiner.hasAccessibility else { break }
+            // Same as Screen Recording: a switch left over from an earlier build looks "on" in System Settings
+            // but doesn't apply to this build. Clear DanielAvatar's entry, then ask again so it re-registers.
+            _ = await Shell.run("/usr/bin/tccutil", ["reset", "Accessibility", Bundle.main.bundleIdentifier ?? "com.dlundh.DanielAvatar"])
+            Diagnostics.log("Reset Accessibility entry for DanielAvatar; requesting again")
+            MeetingJoiner.requestAccessibility()
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+            // The switch takes effect without a relaunch; re-check for a minute so the checklist turns green.
+            Task { @MainActor in
+                for _ in 0..<30 where !MeetingJoiner.hasAccessibility { try? await Task.sleep(for: .seconds(2)) }
+                self.objectWillChange.send()
+            }
         case "camera": cameraInstaller.activate()
         case "mic": runInTerminal("brew install --cask blackhole-2ch")
         case "claude": runInTerminal("curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude")
