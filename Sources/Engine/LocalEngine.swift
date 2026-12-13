@@ -292,6 +292,9 @@ final class LocalEngine: ObservableObject {
     /// A small listening reaction (the owner's own nod once they've recorded some listening material).
     func liveReact(_ kind: String = "ack") { Task { _ = try? await post("/live/react", ["kind": kind], timeout: 3) } }
 
+    /// While an answer is being worked out: the face looks slightly up and away (until the first word).
+    func liveThink(_ on: Bool) { Task { _ = try? await post("/live/think", ["on": on], timeout: 3) } }
+
     /// Asks the live face to render fewer frames (economy 0-2) when the Mac is overloaded.
     func liveQuality(economy: Int, jpeg: Int) { Task { _ = try? await post("/live/quality", ["economy": economy, "jpeg": jpeg], timeout: 3) } }
 

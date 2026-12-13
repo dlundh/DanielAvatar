@@ -1,3 +1,4 @@
+import CoreImage
 import CoreGraphics
 import Foundation
 import Vision
@@ -34,7 +35,7 @@ final class ScreenWatcher: ObservableObject {
 
     /// The owner's open ticket keys (fetched when the meeting starts).
     var ownerTickets: Set<String> = []
-    var ownerNames: [String] = []         // full name and aliases ("Daniel Lundh", "Lundh", "DL")
+    var ownerNames: [String] = []         // full name and aliases ("Alex Kim", "Kim", "AK")
     var colleagueNames: [String] = []     // people who share the owner's first name
     var onFocusChange: ((Focus, Reading) -> Void)?
     /// The avatar's own display name in the meeting app (its tile label is not another person).
@@ -55,6 +56,10 @@ final class ScreenWatcher: ObservableObject {
     private var lastRun = Date.distantPast
     private let interval: TimeInterval = 2.0
 
+    /// The biggest face in the meeting window (usually the person talking) is smiling.
+    @Published private(set) var speakerSmiling = false
+    var onSpeakerSmile: (() -> Void)?
+
     /// Feed every captured frame; text is recognized at most every 2 s, off the main thread.
     func consider(_ image: CGImage) {
         guard !busy, Date().timeIntervalSince(lastRun) >= interval else { return }
@@ -62,8 +67,26 @@ final class ScreenWatcher: ObservableObject {
         lastRun = Date()
         Task.detached(priority: .utility) { [weak self] in
             let lines = Self.recognize(image)
-            await MainActor.run { self?.analyze(lines); self?.busy = false }
+            let smiling = Self.biggestFaceSmiles(image)
+            await MainActor.run {
+                guard let self else { return }
+                self.analyze(lines)
+                if smiling, !self.speakerSmiling { self.onSpeakerSmile?() }
+                self.speakerSmiling = smiling
+                self.busy = false
+            }
         }
+    }
+
+    nonisolated private static let faceDetector = CIDetector(ofType: CIDetectorTypeFace, context: nil,
+                                                              options: [CIDetectorAccuracy: CIDetectorAccuracyLow])
+
+    nonisolated private static func biggestFaceSmiles(_ image: CGImage) -> Bool {
+        guard let det = faceDetector else { return false }
+        let faces = det.features(in: CIImage(cgImage: image), options: [CIDetectorSmile: true]).compactMap { $0 as? CIFaceFeature }
+        guard let big = faces.max(by: { $0.bounds.width < $1.bounds.width }),
+              big.bounds.width > CGFloat(image.width) * 0.08 else { return false }
+        return big.hasSmile
     }
 
     /// Whether the screen pointed at the owner (or at someone else) within the last `seconds`.
@@ -154,7 +177,7 @@ extension ScreenWatcher {
         "macbook", "pro", "air", "speakers", "speaker", "microphone", "blackhole", "iphone", "ipad", "airpods", "headphones", "headset",
         "external", "built-in", "display", "noise", "suppression", "default", "system", "virtual", "danielavatar", "camera", "facetime", "hd"]
 
-    /// Participant tiles carry a name label ("Daniel Lundh", "Alex Kim (Guest)"). Count them to tell a one-on-one
+    /// Participant tiles carry a name label ("Alex Kim", "Sam Lee (Guest)"). Count them to tell a one-on-one
     /// from a group call. Readings while a busy screen is shared are skipped (too much other text).
     fileprivate func countPeople(_ lines: [String], into r: inout Reading) {
         // Lobby, pre-join screen or an empty call: there's nobody to talk to yet.
@@ -211,7 +234,7 @@ extension ScreenWatcher {
 
 /// How a remark refers to the owner.
 enum Addressing: Equatable {
-    case byFullName        // "Daniel Lundh", "Lundh", "DL" — unambiguous
+    case byFullName        // "Alex Kim", "Kim", "AK" — unambiguous
     case byFirstName       // "Daniel" — could be someone else with the same name
     case notNamed
 

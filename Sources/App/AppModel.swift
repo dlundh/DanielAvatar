@@ -28,6 +28,7 @@ final class AppModel: ObservableObject {
     let training = TrainingStudio()
     let performance = PerformanceMonitor()
     let tasks = WorkTasks()
+    let memory = AvatarMemory()
     let workShare = WorkShare()
     let shareNotifications = ShareNotifications()
     let history = MeetingHistory()
@@ -84,6 +85,10 @@ final class AppModel: ObservableObject {
         workShare.avatar = avatar
         workShare.tasks = tasks
         tasks.onFocus = { [weak self] t in self?.workShare.follow(t) }
+        memory.onChange = { [weak self] note in
+            self?.talk.memoryNotes.append(note)
+            self?.meetingAgent.memoryChanged(note)
+        }
         shareNotifications.install()
         shareNotifications.onAnswer = { [weak self] ok in
             guard let self else { return }

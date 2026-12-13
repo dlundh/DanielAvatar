@@ -155,6 +155,8 @@ struct ConsoleView: View {
             HStack {
                 Button("Add note") { agent.addNote(note); note = "" }
                     .help("Taken into account on its next turn.")
+                Button("Remember") { agent.rememberNote(note); note = "" }
+                    .help("Saves this to the avatar's memory: it follows it in this meeting and future ones")
                 Button("Correct now") { agent.correct(note); note = "" }
                     .help("Stops it mid-sentence and has it correct itself.")
                 Button("Say exactly this") { agent.sayVerbatim(note); note = "" }

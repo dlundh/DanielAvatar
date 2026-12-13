@@ -58,6 +58,7 @@ private struct StateDot: View {
 private struct TaskDetail: View {
     @EnvironmentObject var tasks: WorkTasks
     @EnvironmentObject var share: WorkShare
+    @EnvironmentObject var memory: AvatarMemory
     @EnvironmentObject var agent: MeetingAgent
     let item: WorkTasks.Item
     @State private var reply = ""
@@ -124,6 +125,13 @@ private struct TaskDetail: View {
                 TextField("Add details or feedback for this task…", text: $reply, axis: .vertical).lineLimit(1...4)
                 Button("Send") { tasks.reply(item.id, reply); reply = "" }
                     .disabled(reply.trimmingCharacters(in: .whitespaces).isEmpty || item.state == .proposed)
+                Button("Send & remember") {
+                    memory.add(reply, scope: .work, source: "tasks")
+                    if item.state != .proposed { tasks.reply(item.id, reply) }
+                    reply = ""
+                }
+                .disabled(reply.trimmingCharacters(in: .whitespaces).count < 4)
+                .help("Also saves it to the avatar's memory, so future work follows it too")
             }
             Text("Works with rig (or on a new local branch), and never pushes, merges or deploys by itself. Publish to GitHub when you're happy. Continue in Terminal, or pick the work up in Claude desktop with rig from its handoff.")
                 .font(.caption).foregroundStyle(.secondary)

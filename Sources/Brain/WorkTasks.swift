@@ -69,7 +69,8 @@ final class WorkTasks: ObservableObject {
         guard let app, let i = items.firstIndex(where: { $0.id == id }), items[i].state != .running else { return }
         let item = items[i]
         let s = ClaudeSession()
-        var opts = app.claudeOptions(model: app.settings.meetingModel, prompt: Self.workPrompt(owner: app.settings.ownerName, knowledge: app.knowledgeSummary))
+        var opts = app.claudeOptions(model: app.settings.meetingModel, prompt: Self.workPrompt(owner: app.settings.ownerName,
+            knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .work, owner: app.settings.ownerName)))
         opts.readOnly = false
         // Code changes are fine; anything that leaves this Mac or can't be undone is not.
         opts.allowedTools += ["Edit", "Write", "MultiEdit", "Bash"]

@@ -199,14 +199,27 @@ final class TalkSession: ObservableObject {
                     prompt += "\n\n(Your avatar already did this on screen: \(performed.joined(separator: ", ")). Don't add those cues again; reply briefly.)"
                 }
                 TurnClock.mark("sent to Claude")
+                // While the answer is worked out (after any opener), the face looks slightly away, like a person thinking.
+                let think = Task { @MainActor in
+                    try? await Task.sleep(for: .seconds(opener == nil ? 0.6 : 1.4))
+                    guard !Task.isCancelled, self.app.avatar.isLive else { return }
+                    self.app.engine.liveThink(true)
+                }
+                defer { think.cancel() }
                 var splitter = SentenceSplitter()
                 var first = true
+                var memoryTag = false
+                if !self.memoryNotes.isEmpty {
+                    prompt += "\n\n(" + self.memoryNotes.joined(separator: " ") + ")"
+                    self.memoryNotes.removeAll()
+                }
                 for try await piece in session.ask(prompt) {
                     guard !Task.isCancelled, myTurn == self.turn else { break }
-                    if first { TurnClock.mark("Claude: first words"); first = false }
+                    if first { TurnClock.mark("Claude: first words"); first = false; think.cancel() }
                     self.thinking = false
                     self.messages[index].text += piece
-                    if self.speakReplies {
+                    if self.messages[index].text.contains("[REMEMBER") || self.messages[index].text.contains("[FORGET") { memoryTag = true }
+                    if self.speakReplies, !memoryTag {
                         for s in splitter.push(piece) {
                             self.spokeThisTurn = true
                             self.filler?.cancel()
@@ -216,7 +229,8 @@ final class TalkSession: ObservableObject {
                         }
                     }
                 }
-                if self.speakReplies, !Task.isCancelled, myTurn == self.turn, let rest = splitter.flush() {
+                if self.speakReplies, !Task.isCancelled, myTurn == self.turn, let rest = splitter.flush(),
+                   !rest.contains("[REMEMBER"), !rest.contains("[FORGET") {
                     self.remember(rest)
                     self.app.pipeline.say(rest)
                 }
@@ -230,11 +244,32 @@ final class TalkSession: ObservableObject {
                 self.thinking = false
                 self.activity = ""
             }
-            self.messages[index].text = self.messages[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.messages[index].text = self.applyMemoryTags(self.messages[index].text).trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
+    /// Saves [REMEMBER…] / [FORGET…] lines from a reply and replaces them with a visible note.
+    private func applyMemoryTags(_ text: String) -> String {
+        var out = text
+        let re = try! NSRegularExpression(pattern: #"\[(REMEMBER(?:-WORK|-MEETINGS)?|FORGET):\s*([^\]]+)\]"#)
+        for m in re.matches(in: text, range: NSRange(text.startIndex..., in: text)).reversed() {
+            guard let all = Range(m.range, in: out), let k = Range(m.range(at: 1), in: text), let v = Range(m.range(at: 2), in: text) else { continue }
+            let kind = String(text[k]), value = String(text[v])
+            var note = ""
+            if kind == "FORGET" {
+                note = app.memory.forget(matching: value).map { "🧠 Forgot: \($0.text)" } ?? ""
+            } else {
+                let scope: AvatarMemory.Scope = kind.hasSuffix("WORK") ? .work : kind.hasSuffix("MEETINGS") ? .meetings : .everywhere
+                note = app.memory.add(value, scope: scope, source: "talk").map { "🧠 Remembered: \($0.text)" } ?? ""
+            }
+            out.replaceSubrange(all, with: note)
+        }
+        return out
+    }
+
     private var spokeThisTurn = false
+    /// Memory changes made outside this chat (Persona, console), passed along with the next message.
+    var memoryNotes: [String] = []
 
     /// Short, natural phrases only — and at most one per turn.
     private func playFiller(_ line: String) {
@@ -333,7 +368,7 @@ final class TalkSession: ObservableObject {
         }
         let settings = app.settings
         try s.start(app.claudeOptions(model: settings.chatModel,
-                                      prompt: Persona.talkPrompt(settings, knowledge: app.knowledgeSummary)))
+                                      prompt: Persona.talkPrompt(settings, knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .everywhere, owner: settings.ownerName))))
         claude = s
         return s
     }

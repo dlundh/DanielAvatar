@@ -75,7 +75,7 @@ struct AppSettings: Codable, Equatable {
         }
     }
 
-    /// Other ways people refer to the owner that are unambiguous ("Daniel Lundh", "Lundh", "DL"), comma-separated.
+    /// Other ways people refer to the owner that are unambiguous ("Alex Kim", "Kim", "AK"), comma-separated.
     var ownerAliases = ""
     /// Colleagues who share the owner's first name ("Daniel Smith"), comma-separated. Then a bare first name
     /// isn't enough to answer: the avatar waits for a clearer cue (full name, the shared board, the context).

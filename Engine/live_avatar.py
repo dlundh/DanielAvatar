@@ -47,6 +47,7 @@ POSES = {
     "look_up_left": {"yaw": -8.0, "pitch": -6.0}, "look_up_right": {"yaw": 8.0, "pitch": -6.0},
     "tilt_left": {"roll": -10.0}, "tilt_right": {"roll": 10.0},
     "look_center": {},
+    "attentive": {"roll": 3.5, "pitch": 1.5},       # a small, interested tilt while someone asks something
 }
 MOVES = {"nod": ("nod", 0.9, 9.0), "double_nod": ("double_nod", 1.2, 8.0), "shake": ("shake", 1.2, 11.0)}
 EMOTION_NAMES = ("angry", "disgust", "fear", "happy", "neutral", "sad", "surprise", "contempt")
@@ -72,7 +73,7 @@ def poses_from_range(r):
         "look_up": {"pitch": -up}, "look_down": {"pitch": down},
         "look_up_left": {"yaw": -0.7 * yaw, "pitch": -0.7 * up}, "look_up_right": {"yaw": 0.7 * yaw, "pitch": -0.7 * up},
         "tilt_left": {"roll": -roll}, "tilt_right": {"roll": roll},
-        "look_center": {},
+        "look_center": {}, "attentive": {"roll": 0.35 * roll, "pitch": 1.5},
     }
 CONTEXT = 25         # left audio context for audio features (frames)
 
@@ -102,6 +103,38 @@ BLINK_SEQ = [5, 6, 7, 7, 8, 9, 10, 11, 13]
 LIP_GAIN = 0.9          # mouth movement strength while speaking (1 = model as is; a touch less looks natural)
 SPEECH_RMS = 0.012      # audio level above which a frame counts as speech
 IDLE_POSE_GAIN = 0.55   # head motion while listening, relative to speaking: people hold still when they listen
+
+
+def _inhale_offsets():
+    """A breath before speaking: the head lifts ~1.2° over 0.3 s and settles back as the words start."""
+    n = int(0.6 * FPS)
+    out = []
+    for i in range(n):
+        t = i / (n - 1)
+        out.append({"delta_pitch": -1.2 * np.sin(np.pi * t)})
+    return out
+
+
+def _stress_points(wav, rng, spacing=1.6):
+    """Frames (25 fps) of the clearly stressed syllables in a phrase, with a nod size for each: local loudness
+    peaks well above the phrase's typical level, at least `spacing` s apart, not at the very start or end,
+    and not every one (people don't nod on every stress)."""
+    m = len(wav) // HOP25
+    if m < int(1.2 * FPS):
+        return []
+    lv = np.sqrt(np.mean(wav[: m * HOP25].reshape(m, HOP25) ** 2, axis=1))
+    voiced = lv[lv > SPEECH_RMS]
+    if len(voiced) < 10:
+        return []
+    ref = float(np.median(voiced))
+    smooth = np.convolve(lv, np.ones(3) / 3, mode="same")
+    picks, last = [], -10 ** 6
+    for i in range(int(0.4 * FPS), m - int(0.3 * FPS)):
+        if smooth[i] > 1.55 * ref and smooth[i] >= smooth[max(0, i - 3): i + 4].max() and i - last >= spacing * FPS:
+            last = i
+            if rng.random() < 0.65:
+                picks.append((i, float(np.clip(1.6 + 2.0 * (smooth[i] / ref - 1.55), 1.6, 3.2))))
+    return picks
 
 
 class LiveAvatar:
@@ -193,6 +226,8 @@ class LiveAvatar:
         self.out_q = queue.Queue(maxsize=16)
         self.client = None
 
+    thinking = False
+
     def _torch_stitch(self):
         import torch
         from ampixa_talkinghead import weights
@@ -244,6 +279,16 @@ class LiveAvatar:
             # People tend to blink as they finish a phrase.
             if len(wav) > SR and self.rng.random() < 0.6:
                 self._add_blink(self.speech_end + int(self.rng.integers(-3, 4)))
+            f_start = start // HOP25
+            if not contiguous:
+                # Getting ready to speak: stop "thinking" (eyes back to the camera) and take a small breath —
+                # a slight lift of the head just before the first word.
+                self.thinking = False
+                self.pose_events.append((max(cut, f_start - 8), {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}, None))
+                self.moves.append((max(cut, f_start - 9), _inhale_offsets()))
+            # Emphasis: a small nod on the stressed words, timed to the voice itself.
+            for i, amp in _stress_points(wav, self.rng):
+                self.moves.append((f_start + i - 2, gesture_offsets([{"t": 0, "type": "nod", "dur": 0.45, "amp": amp}], int(0.45 * FPS) + 2)))
             return {"start_time": self.t0 + start / SR, "start_frame": start // HOP25,
                     "frames": int(np.ceil(len(wav) / HOP25)), "contiguous": contiguous}
 
@@ -293,6 +338,24 @@ class LiveAvatar:
             n = int(0.8 * FPS) + 2
             self.moves.append((f, gesture_offsets([{"t": 0, "type": "nod", "dur": 0.8, "amp": 4.0}], n)))
             return {"done": "nod", "frame": f}
+
+    def think(self, on=True):
+        """While an answer is being worked out: look slightly up and away, as people do when thinking, until the
+        first word (or `on=False`). A different side each time."""
+        with self.lock:
+            f = max(self.last_rendered + 1, self.playhead() + MIN_LEAD)
+            if on and not self.thinking and self.speech_end < f:
+                self.thinking = True
+                side = "look_up_left" if self.rng.random() < 0.5 else "look_up_right"
+                look = {k: 0.55 * v for k, v in self.poses[side].items()}
+                self.pose_events.append((f, {"yaw": 0.0, "pitch": 0.0, "roll": 0.0, **look}, f + int(6 * FPS)))
+                if self.rng.random() < 0.5:
+                    self._add_blink(f + 2)          # a glance away often comes with a blink
+                return {"thinking": True, "frame": f}
+            if not on and self.thinking:
+                self.thinking = False
+                self.pose_events.append((f, {"yaw": 0.0, "pitch": 0.0, "roll": 0.0}, None))
+            return {"thinking": self.thinking}
 
     def _add_blink(self, f):
         """Adds a blink at frame f unless one is already close by (motion before f may be final)."""
@@ -353,7 +416,7 @@ class LiveAvatar:
         with self.lock:
             for j in range(k - 6, k + 4):
                 if self._level(j) > SPEECH_RMS:
-                    w = 1 - (k - j) / 7 if j <= k else 1 - (j - k) / 4
+                    w = 1 - (k - j) / 7 if j <= k else 1 - (j - k) / 7
                     best = max(best, w)
         return best
 

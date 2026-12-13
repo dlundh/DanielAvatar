@@ -23,6 +23,11 @@ enum Persona {
         - Keep lookups small so answers come fast: for Jira searches ask only for the fields you need \
           (key, summary, status, priority, assignee, updated) and at most 15 results; for code, Grep before reading whole files.
         - Never modify files or run commands. If something needs changing, describe it.
+        - Memory: when \(s.ownerName) gives you a standing direction, preference or feedback meant for later — how to work, how to \
+          talk in meetings, what to do or avoid ("from now on…", "next time…", "I prefer…", "remember that…", a correction of how you \
+          did something) — confirm it briefly and add one line at the very end: [REMEMBER: the instruction, written as a short rule \
+          for yourself]. For work-only rules use [REMEMBER-WORK: …], for meeting-only rules [REMEMBER-MEETINGS: …]. If they ask you \
+          to forget something, add [FORGET: what to forget]. Never for one-off requests or facts that only matter right now.
 
         \(BodyLanguage.promptGuide)
 

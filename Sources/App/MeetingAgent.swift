@@ -119,7 +119,7 @@ final class MeetingAgent: ObservableObject {
         s.onToolActivity = { [weak self] name in Task { @MainActor in self?.activity = AppModel.describeTool(name) } }
         do {
             try s.start(app.claudeOptions(model: settings.meetingModel,
-                                          prompt: Persona.meetingPrompt(settings, meeting: m.context, knowledge: app.knowledgeSummary)))
+                                          prompt: Persona.meetingPrompt(settings, meeting: m.context, knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .meetings, owner: settings.ownerName))))
             claude = s
         } catch {
             warn("Claude couldn't start: \(error.localizedDescription). The avatar will only listen.")
@@ -323,7 +323,23 @@ final class MeetingAgent: ObservableObject {
             warn("Screen & audio recording permission is off, so the avatar can't hear the meeting. Allow it in Setup.")
             return
         }
-        capture.onAudio = { [weak self] pcm in Task { @MainActor in self?.app.listener.feed(pcm) } }
+        capture.onAudio = { [weak self] pcm in Task { @MainActor in self?.app.listener.feed(pcm); self?.reactor.feed(pcm) } }
+        reactor.canReact = { [weak self] in
+            guard let self else { return false }
+            return self.phase == .live && !self.takenOver && !self.app.pipeline.isSpeaking && self.answering == nil && self.app.avatar.isLive
+        }
+        reactor.react = { [weak self] in self?.app.engine.liveReact("ack") }
+        // Smile back when the person talking smiles (only while listening, and not too often).
+        watcher.onSpeakerSmile = { [weak self] in
+            guard let self, self.phase == .live, !self.takenOver, !self.app.pipeline.isSpeaking, self.app.avatar.isLive,
+                  Date().timeIntervalSince(self.lastMirroredSmile) > 20 else { return }
+            self.lastMirroredSmile = Date()
+            self.app.engine.liveGesture(["smile"])
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2.5))
+                if !self.app.pipeline.isSpeaking { self.app.engine.liveGesture(["serious"]) }
+            }
+        }
         capture.onFrame = { [weak self] img in Task { @MainActor in self?.monitorImage = img; self?.watcher.consider(img) } }
         capture.onError = { [weak self] msg in Task { @MainActor in self?.warn("Capture stopped: \(msg)") } }
         for attempt in 0..<20 {
@@ -423,6 +439,8 @@ final class MeetingAgent: ObservableObject {
         transcript.append(TranscriptLine(speaker: .participants, text: text))
         unsent.append(text)
         lastHeardAt = Date()
+        // A question was asked: a small, interested tilt while it's considered.
+        if text.hasSuffix("?"), !app.pipeline.isSpeaking, app.avatar.isLive, !takenOver { app.engine.liveGesture(["attentive"]) }
         openQuestionTask?.cancel()   // someone spoke: any pending open question has been picked up (or moved on)
         if askedForContext, !purposeKnown, text.split(separator: " ").count >= 6 { purposeKnown = true }
         // Someone started talking over the avatar: let them have the floor.
@@ -457,6 +475,8 @@ final class MeetingAgent: ObservableObject {
     }
     private var answerStartedAt = Date.distantPast
     private var spokenThisTurn = false
+    private let reactor = ListeningReactor()
+    private var lastMirroredSmile = Date.distantPast
     private var silentTurn = false
 
     /// "Hey", "hello", "how's it going", "can you hear me", "say something"…
@@ -695,13 +715,23 @@ final class MeetingAgent: ObservableObject {
             self.openMic()
             self.app.pipeline.say("Give me a second, I'm checking that.")
         }
+        // Looking slightly away while the answer is worked out, like a person thinking (the first word ends it).
+        let think = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.2))
+            guard !Task.isCancelled, !self.spokenThisTurn, !self.silentTurn, self.app.avatar.isLive else { return }
+            self.app.engine.liveThink(true)
+        }
         let giveUp = Task { @MainActor in
             try? await Task.sleep(for: .seconds(45))
             guard !Task.isCancelled, !self.spokenThisTurn else { return }
             self.log("The answer took too long; dropped it.")
             claude.interrupt()
         }
-        defer { holdOn.cancel(); giveUp.cancel(); silentTurn = false }
+        defer {
+            holdOn.cancel(); giveUp.cancel(); think.cancel()
+            if !spokenThisTurn { app.engine.liveThink(false) }
+            silentTurn = false
+        }
         var full = ""
         var splitter = SentenceSplitter()
         var silent = false
@@ -840,6 +870,19 @@ final class MeetingAgent: ObservableObject {
     }
 
     // MARK: owner controls
+
+    /// Something was added to or removed from the avatar's memory: it applies from the next turn.
+    func memoryChanged(_ note: String) {
+        guard isActive else { return }
+        ownerNotes.append(note)
+    }
+
+    /// Saves the owner's note to the avatar's memory (for later meetings) and uses it now too.
+    func rememberNote(_ text: String) {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let e = app.memory.add(t, scope: .meetings, source: "console") else { return }
+        transcript.append(TranscriptLine(speaker: .owner, text: "🧠 Remembered for future meetings: \(e.text)"))
+    }
 
     /// A private note the avatar takes into account on its next turn.
     func addNote(_ text: String) {

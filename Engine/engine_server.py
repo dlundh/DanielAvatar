@@ -455,6 +455,13 @@ def live_react(body):
     return av.react(body.get("kind", "ack"))
 
 
+def live_think(body):
+    av = LIVE["avatar"]
+    if av is None or not av.running:
+        return {"thinking": False}
+    return av.think(bool(body.get("on", True)))
+
+
 def live_quality(body):
     av = LIVE["avatar"]
     if av is None or not av.running:
@@ -622,6 +629,7 @@ ROUTES = {
     "/live/status": live_status,
     "/live/stop": live_stop,
     "/live/react": live_react,
+    "/live/think": live_think,
     "/live/library": live_library,
     "/live/quality": live_quality,
     "/train/process": train_process,

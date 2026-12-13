@@ -22,6 +22,7 @@ struct DanielAvatarApp: App {
                 .environmentObject(app.training)
                 .environmentObject(app.performance)
                 .environmentObject(app.tasks)
+                .environmentObject(app.memory)
                 .environmentObject(app.workShare)
                 .environmentObject(app.history)
                 .environmentObject(app.listener)

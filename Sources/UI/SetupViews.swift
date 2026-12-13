@@ -89,9 +89,39 @@ struct SetupView: View {
 
 struct PersonaView: View {
     @EnvironmentObject var app: AppModel
+    @EnvironmentObject var memory: AvatarMemory
+    @State private var newMemory = ""
+    @State private var newScope: AvatarMemory.Scope = .everywhere
 
     var body: some View {
         Form {
+            Section {
+                if memory.entries.isEmpty {
+                    Text("Nothing yet. Tell the avatar in Talk (“from now on, keep stand-up updates under a minute”), press Remember in the Live Console, or add a line here.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+                ForEach(memory.entries) { e in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(e.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                        Picker("", selection: Binding(get: { e.scope }, set: { var c = e; c.scope = $0; memory.update(c) })) {
+                            ForEach(AvatarMemory.Scope.allCases) { Text($0.label).tag($0) }
+                        }
+                        .labelsHidden().frame(width: 130)
+                        Button(role: .destructive) { memory.remove(e.id) } label: { Image(systemName: "trash") }
+                            .buttonStyle(.borderless).help("Forget this")
+                    }
+                }
+                HStack {
+                    TextField("Something to remember, e.g. “Always open pull requests as drafts”", text: $newMemory)
+                        .onSubmit(addMemory)
+                    Picker("", selection: $newScope) { ForEach(AvatarMemory.Scope.allCases) { Text($0.label).tag($0) } }
+                        .labelsHidden().frame(width: 130)
+                    Button("Add", action: addMemory).disabled(newMemory.trimmingCharacters(in: .whitespaces).count < 4)
+                }
+                Text("Your standing directions and feedback. The avatar follows them when it talks with you (Everywhere), in meetings, and in work it does with Claude Code (Work) — including sessions you pick up in Claude desktop. Only you add to this; nothing said by others in a meeting is saved here.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("What the avatar remembers") }
+
             Section {
                 TextField("Your name", text: $app.settings.ownerName)
                 TextField("Role", text: $app.settings.ownerRole)
@@ -109,7 +139,7 @@ struct PersonaView: View {
                 Toggle("Stand-ups: give my update when the shared board shows my tickets", isOn: $app.settings.standupMode)
             } header: { Text("Rules in meetings") }
             Section {
-                TextField("Other names people use for you", text: $app.settings.ownerAliases, prompt: Text("Daniel Lundh, Lundh, DL"))
+                TextField("Other names people use for you", text: $app.settings.ownerAliases, prompt: Text("e.g. Alex Kim, Kim, AK"))
                 TextField("Colleagues with your first name", text: $app.settings.sameFirstNameColleagues, prompt: Text("e.g. Daniel Smith"))
                 Toggle("In a call with just one other person, reply without waiting for my name", isOn: $app.settings.replyFreelyOneOnOne)
                 Toggle("Say hello after joining (when the AI disclosure isn't said)", isOn: $app.settings.greetOnJoin)
@@ -123,5 +153,9 @@ struct PersonaView: View {
             } header: { Text("Disclosure") }
         }
         .formStyle(.grouped)
+    }
+
+    private func addMemory() {
+        if memory.add(newMemory, scope: newScope, source: "you") != nil { newMemory = "" }
     }
 }
