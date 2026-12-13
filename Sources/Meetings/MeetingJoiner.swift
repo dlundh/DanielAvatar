@@ -58,10 +58,13 @@ enum MeetingJoiner {
         let prefix = platform.bundleIDs.first ?? "-"
         for running in NSWorkspace.shared.runningApplications {
             let bid = running.bundleIdentifier ?? ""
-            let isTeams = bid.hasPrefix(prefix), isBanner = bid == "com.apple.notificationcenterui"
-            guard isTeams || isBanner else { continue }
+            // Teams draws its own toasts (incoming calls, "meeting started") in a tall transparent window of its
+            // "Notification Center" helper; macOS banners come from the system's notification center.
+            let isToasts = bid.hasPrefix(prefix) && bid.hasSuffix(".notificationcenter")
+            let isTeams = bid.hasPrefix(prefix) && !isToasts, isBanner = bid == "com.apple.notificationcenterui"
+            guard isTeams || isBanner || isToasts else { continue }
             let app = AXUIElementCreateApplication(running.processIdentifier)
-            if isTeams { exposeWebContent(app) }
+            if isTeams || isToasts { exposeWebContent(app) }
             var windows: CFTypeRef?
             guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
                   let list = windows as? [AXUIElement] else { continue }
@@ -71,6 +74,11 @@ enum MeetingJoiner {
                 if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success, let v = sizeRef,
                    CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &size) }
                 if isTeams, !(size.width > 0 && size.width < 800 && size.height < 520) { continue }
+                if isToasts {
+                    var texts: [String] = []
+                    collect(window, into: &texts, accepts: nil, depth: 0)
+                    guard !texts.isEmpty else { continue }   // nothing showing in the toast layer
+                }
                 if isBanner {
                     var texts: [String] = []
                     collect(window, into: &texts, accepts: nil, depth: 0)
@@ -113,7 +121,12 @@ enum MeetingJoiner {
 
     /// Is any small window of the app on screen (a notification / incoming-call toast)?
     /// Cheap check (window list only): a small Teams window or a notification banner is on screen.
-    static func popupShowing(_ platform: MeetingPlatform) -> Bool { smallWindowShowing(platform) }
+    static func popupShowing(_ platform: MeetingPlatform) -> Bool {
+        let toastHelper = NSWorkspace.shared.runningApplications.contains {
+            ($0.bundleIdentifier ?? "").hasPrefix(platform.bundleIDs.first ?? "-") && ($0.bundleIdentifier ?? "").hasSuffix(".notificationcenter")
+        }
+        return toastHelper || smallWindowShowing(platform)
+    }
 
     private static func smallWindowShowing(_ platform: MeetingPlatform) -> Bool {
         let prefix = platform.bundleIDs.first ?? "-"
