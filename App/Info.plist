@@ -26,7 +26,7 @@
     <key>NSCameraUsageDescription</key><string>DanielAvatar records your Face Lab session to build your avatar, and can pass your real camera into a meeting when you take over.</string>
     <key>NSCalendarsFullAccessUsageDescription</key><string>DanielAvatar reads your calendars to find upcoming meetings it can join for you.</string>
     <key>NSCalendarsUsageDescription</key><string>DanielAvatar reads your calendars to find upcoming meetings it can join for you.</string>
-    <key>NSAppleEventsUsageDescription</key><string>DanielAvatar opens meeting links and opens Terminal for setup steps.</string>
+    <key>NSAppleEventsUsageDescription</key><string>DanielAvatar opens meeting links, opens Terminal for setup steps, and (if you turn it on) finds meeting invitations in Apple Mail.</string>
     <key>NSSystemExtensionUsageDescription</key><string>Installs the DanielAvatar Camera so meeting apps can show your avatar.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>DanielAvatar reads the folders you add to its knowledge base.</string>
     <key>NSDesktopFolderUsageDescription</key><string>DanielAvatar reads the folders you add to its knowledge base.</string>

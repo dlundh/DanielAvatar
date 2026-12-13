@@ -97,12 +97,17 @@ struct MeetingsView: View {
                 HStack {
                     Text("Upcoming")
                     Spacer()
-                    Button { Task { await calendar.refresh(icsFeeds: app.settings.icsFeeds) } } label: { Image(systemName: "arrow.clockwise") }
+                    Button { Task { await calendar.refresh(icsFeeds: app.settings.icsFeeds, manual: true) } } label: { Image(systemName: "arrow.clockwise") }
                         .buttonStyle(.borderless)
                 }
             }
 
             Section {
+                Toggle("Find meeting invitations in Apple Mail", isOn: $app.settings.findInvitesInMail)
+                    .help("For invites that arrive as an email with a link and a time but never become calendar events (personal Teams “Share meeting invite”). Only recent emails containing a Teams, Zoom or Meet link are read, and only their title, time and link are used. Apple Mail needs to be open.")
+                if !calendar.mailStatus.isEmpty { Text(calendar.mailStatus).font(.caption).foregroundStyle(.secondary) }
+                Text("Reads every inbox in Apple Mail — iCloud, Gmail, Outlook, work mail. For Gmail, add your Google account in Internet Accounts with Mail and Calendars on: Google Calendar invitations then arrive as calendar events, and shared links in Gmail are found here.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if !calendar.accounts.isEmpty {
                     LabeledContent("Reading", value: calendar.accounts.joined(separator: " · ")).font(.callout)
                 }

@@ -49,6 +49,8 @@ struct AppSettings: Codable, Equatable {
     var icsFeeds: [String] = []
     /// Meetings added by their join link and time (when the meeting's calendar isn't on this Mac).
     var scheduledLinks: [ScheduledLink] = []
+    /// Also list meeting invitations found in Apple Mail (texts with a join link and a time, e.g. personal Teams invites).
+    var findInvitesInMail = false
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
         case addressed, smart, questions, conversational
         var id: String { rawValue }

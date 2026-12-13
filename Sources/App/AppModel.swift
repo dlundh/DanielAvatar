@@ -117,9 +117,11 @@ final class AppModel: ObservableObject {
         await checkClaude()
         if CGPreflightScreenCaptureAccess() { await MeetingCapture.verifyPermission() }
         calendar.scheduledLinks = { [unowned self] in self.settings.scheduledLinks }
+        calendar.scanMail = { [unowned self] in self.settings.findInvitesInMail }
         await calendar.refresh(icsFeeds: settings.icsFeeds)
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()
+        await refreshGitHub()
         if engine.isInstalled {
             await engine.start()
             if settings.voiceEngine == .cloned, let p = settings.voiceProfile {
@@ -381,7 +383,7 @@ final class AppModel: ObservableObject {
         if old.renderer != settings.renderer {
             if settings.renderer == .neural { Task { await prepareNeural() } } else { stopNeural() }
         }
-        if old.icsFeeds != settings.icsFeeds || old.scheduledLinks != settings.scheduledLinks { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
+        if old.icsFeeds != settings.icsFeeds || old.scheduledLinks != settings.scheduledLinks || old.findInvitesInMail != settings.findInvitesInMail { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
     }
 
     // MARK: Voice Lab
@@ -488,6 +490,11 @@ final class AppModel: ObservableObject {
             Check(id: "claude", title: "Claude Code CLI (your subscription)", ok: claudeStatus.hasPrefix("Found"), detail: claudeStatus),
             Check(id: "speech", title: "Microphone & speech recognition", ok: speechOK, detail: speechOK ? "Allowed" : "Needed to talk to the avatar"),
             Check(id: "fast", title: "Apple on-device model", ok: FastBrain.isAvailable, detail: FastBrain.availabilityDescription + " — used for instant meeting decisions"),
+            Check(id: "github", title: "GitHub", ok: githubUser != nil && knowledge.mcpServers.contains { $0.name == "github" },
+                  detail: githubUser.map { u in knowledge.mcpServers.contains { $0.name == "github" }
+                      ? "Signed in as \(u) — the avatar can read your repos, issues and PRs; tasks can publish draft PRs"
+                      : "Signed in as \(u) — click to give the avatar read-only access" }
+                      ?? "Sign in with your browser so the avatar can read repos and tasks can open draft PRs"),
             Check(id: "calendar", title: "Calendars", ok: EKEventStore.authorizationStatus(for: .event) == .fullAccess, detail: calendar.access),
             Check(id: "screen", title: "Screen & system audio recording", ok: MeetingCapture.hasPermission(),
                   detail: MeetingCapture.hasPermission() ? "Lets the avatar hear and show the meeting"
@@ -529,6 +536,7 @@ final class AppModel: ObservableObject {
                 for _ in 0..<30 where !MeetingJoiner.hasAccessibility { try? await Task.sleep(for: .seconds(2)) }
                 self.objectWillChange.send()
             }
+        case "github": await connectGitHub()
         case "camera": cameraInstaller.activate()
         case "mic": runInTerminal("brew install --cask blackhole-2ch")
         case "claude": runInTerminal("curl -fsSL https://claude.ai/install.sh | bash && ~/.local/bin/claude")
@@ -538,6 +546,39 @@ final class AppModel: ObservableObject {
     }
 
     @Published var screenPermissionRequested = false
+
+    // MARK: GitHub
+
+    /// The GitHub account the `gh` CLI is signed in to (the token stays in gh's keychain entry; the app never reads it).
+    @Published private(set) var githubUser: String?
+
+    func refreshGitHub() async {
+        guard let gh = Shell.which("gh") else { githubUser = nil; return }
+        let r = await Shell.run(gh, ["api", "user", "--jq", ".login"])
+        let login = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        githubUser = r.status == 0 && !login.isEmpty && !login.contains(" ") ? login : nil
+    }
+
+    /// Browser sign-in through GitHub's own CLI, then the read-only connector for the avatar.
+    func connectGitHub() async {
+        await refreshGitHub()
+        if githubUser == nil {
+            let login = "gh auth login --hostname github.com --web --git-protocol https"
+            runInTerminal(Shell.which("gh") == nil ? "brew install gh && \(login)" : login)
+            // Wait (up to 5 minutes) for the browser sign-in to finish.
+            for _ in 0..<100 where githubUser == nil {
+                try? await Task.sleep(for: .seconds(3))
+                await refreshGitHub()
+            }
+            guard githubUser != nil else { return }
+        }
+        await knowledge.refreshMCP()
+        if !knowledge.mcpServers.contains(where: { $0.name == "github" }),
+           let preset = KnowledgeManager.presets.first(where: { $0.name == "github" }) {
+            await knowledge.addPreset(preset)
+        }
+        objectWillChange.send()
+    }
 
     /// Quits and reopens the app (macOS applies Screen Recording permission only to a fresh launch).
     func relaunch() {

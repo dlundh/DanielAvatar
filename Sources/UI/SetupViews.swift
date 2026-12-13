@@ -67,6 +67,7 @@ struct SetupView: View {
         case "screen": return app.screenPermissionRequested ? "Relaunch" : "Allow"
         case "mic": return "Install BlackHole…"
         case "claude": return "Install Claude Code…"
+        case "github": return app.githubUser == nil ? "Connect GitHub…" : "Give the avatar access"
         default: return "Allow"
         }
     }

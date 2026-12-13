@@ -27,6 +27,12 @@ final class CalendarService: ObservableObject {
     var hasMicrosoftAccount: Bool { accounts.contains { $0.hasPrefix("Exchange") || $0.localizedCaseInsensitiveContains("outlook") || $0.localizedCaseInsensitiveContains("microsoft") } }
     /// Meetings added by link in the app.
     var scheduledLinks: () -> [ScheduledLink] = { [] }
+    /// Whether to look in Apple Mail for invitations that aren't calendar events.
+    var scanMail: () -> Bool = { false }
+    @Published private(set) var mailStatus = ""
+    private var mailFound: [MailInvites.Found] = []
+    private var lastMailScan = Date.distantPast
+    private var mailScanning = false
 
     private let store = EKEventStore()
     private var refreshTimer: Timer?
@@ -47,7 +53,7 @@ final class CalendarService: ObservableObject {
         }
     }
 
-    func refresh(icsFeeds: [String]) async {
+    func refresh(icsFeeds: [String], manual: Bool = false) async {
         var all: [UpcomingMeeting] = []
         let now = Date()
         let horizon = now.addingTimeInterval(7 * 24 * 3600)
@@ -82,6 +88,24 @@ final class CalendarService: ObservableObject {
         for feed in icsFeeds {
             all += await ICSFeed.fetch(feed, from: now.addingTimeInterval(-3600), to: horizon)
         }
+        if scanMail() {
+            // Mail is slow to search, so look at most every 5 minutes (or when asked to refresh by hand after a while).
+            if !mailScanning, Date().timeIntervalSince(lastMailScan) > (manual ? 30 : 290) {
+                mailScanning = true
+                mailStatus = "Mail: looking for invitations…"
+                let (found, error) = await MailInvites.scan()
+                mailScanning = false
+                lastMailScan = Date()
+                if error == nil { mailFound = found }
+                mailStatus = error.map { "Mail: \($0)" } ?? "Mail: \(found.count) invitation\(found.count == 1 ? "" : "s") with a meeting link in the last 2 days"
+            }
+            for f in mailFound where f.end > now {
+                if all.contains(where: { $0.link?.url == f.link.url }) { continue }
+                all.append(UpcomingMeeting(id: "mail|\(f.link.url.absoluteString)|\(Int(f.start.timeIntervalSince1970))", title: f.title,
+                                           start: f.start, end: f.end, calendar: "From Mail", attendees: [], notes: "",
+                                           link: f.link, source: "Mail"))
+            }
+        } else { mailStatus = ""; mailFound = [] }
         for s in scheduledLinks() {
             let end = s.start.addingTimeInterval(Double(s.minutes) * 60)
             guard end > now else { continue }
