@@ -51,22 +51,13 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.bundleIDs = bundleIDs
         self.titleHint = titleHint
 
-        // Sound: the whole app.
-        let audioConfig = SCStreamConfiguration()
-        audioConfig.capturesAudio = true
-        audioConfig.sampleRate = 48_000
-        audioConfig.channelCount = 1
-        audioConfig.excludesCurrentProcessAudio = true
-        audioConfig.width = 2
-        audioConfig.height = 2
-        audioConfig.minimumFrameInterval = CMTime(value: 1, timescale: 1)
-        let a = SCStream(filter: SCContentFilter(display: display, including: [app], exceptingWindows: []), configuration: audioConfig, delegate: self)
-        try a.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try await a.startCapture()
-        stream = a
-
+        // Sound and picture both come from the meeting window: Teams plays call audio through the meeting
+        // window's process, so a capture of the app as a whole can miss it.
         // Picture: the meeting window.
         await aimVideo(content: content)
+        if videoStream == nil {
+            throw NSError(domain: "DanielAvatar", code: 11, userInfo: [NSLocalizedDescriptionKey: "No meeting window to listen to yet."])
+        }
         watchTask?.cancel()
         watchTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -109,7 +100,10 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if let cur = windows.first(where: { $0.windowID == videoWindowID }), score(cur) >= score(best) - 0.5 { return }
         try? await videoStream?.stopCapture()
         let config = SCStreamConfiguration()
-        config.capturesAudio = false
+        config.capturesAudio = true
+        config.sampleRate = 48_000
+        config.channelCount = 1
+        config.excludesCurrentProcessAudio = true
         config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
         config.width = 1280
         config.height = 800
@@ -118,6 +112,7 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let v = SCStream(filter: SCContentFilter(desktopIndependentWindow: best), configuration: config, delegate: self)
         do {
             try v.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            try v.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
             try await v.startCapture()
             videoStream = v
             videoWindowID = best.windowID
@@ -154,9 +149,10 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         if stream === videoStream {
-            // The meeting window closed or changed; the watcher picks another one.
+            // The meeting window closed or changed; the watcher picks another one within a few seconds.
             videoStream = nil
             videoWindowID = nil
+            Diagnostics.log("[meeting] The meeting window stopped; looking for it again")
             return
         }
         onError?(error.localizedDescription)

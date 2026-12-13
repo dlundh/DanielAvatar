@@ -79,9 +79,11 @@ enum MeetingJoiner {
     }
 
     private static func isUnmuteLabel(_ name: String) -> Bool {
-        let l = name.lowercased()
-        return l.hasPrefix("unmute") || l.contains("turn on microphone") || l.contains("unmute")
-            || l.hasSuffix(" off") || l.contains("is off") || l.hasSuffix("muted") || l.contains("muted,") || l.contains(", muted")
+        let l = name.lowercased().trimmingCharacters(in: .whitespaces)
+        // "Unmuted" is Teams' confirmation that the mic is ON — not an "Unmute" button.
+        if l.hasPrefix("unmuted") { return false }
+        return l.hasPrefix("unmute") || l.contains("turn on microphone")
+            || l.hasSuffix(" off") || l.contains("is off") || l.hasSuffix(", muted") || l.hasSuffix(" muted") && !l.hasSuffix("unmuted")
     }
 
     private static func findMicButton(_ pid: pid_t) -> (AXUIElement, String)? {

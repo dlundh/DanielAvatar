@@ -216,12 +216,16 @@ final class MeetingAgent: ObservableObject {
                 // Someone is really there: in the meeting (not the lobby) and either heard, or on screen for 5 s.
                 let heardSomeone = self.transcript.contains { $0.speaker == .participants }
                 let seenSomeone = (self.watcher.othersInCall ?? 0) >= 1 && Date().timeIntervalSince(self.watcher.othersSince) > 5
-                let someone = !self.watcher.inLobby && (heardSomeone || seenSomeone)
+                let someone = !self.watcher.inLobby && (seenSomeone || (heardSomeone && (self.watcher.othersInCall ?? 0) >= 1))
                 let quiet = Date().timeIntervalSince(self.lastHeardAt) > 1.5
                 guard someone, quiet, Date().timeIntervalSince(joined) > 3, !self.takenOver, !self.paused,
                       !self.app.pipeline.isSpeaking, self.answering == nil else { continue }
                 let line = self.isOneOnOne ? "Hey! Good to see you." : "Hi everyone!"
                 self.lastAvatarTurn = Date()
+                // Open the mic first and give the meeting app a moment, so the whole hello is heard.
+                self.openMic()
+                try? await Task.sleep(for: .seconds(1.2))
+                guard self.phase == .live, !self.app.pipeline.isSpeaking, self.answering == nil else { return }
                 self.speak(line, record: true)
                 return
             }
@@ -650,6 +654,7 @@ final class MeetingAgent: ObservableObject {
         let holdOn = Task { @MainActor in
             try? await Task.sleep(for: .seconds(9))
             guard !Task.isCancelled, !self.spokenThisTurn, !self.app.pipeline.isSpeaking, self.phase == .live, !self.silentTurn else { return }
+            self.openMic()
             self.app.pipeline.say("Give me a second, I'm checking that.")
         }
         let giveUp = Task { @MainActor in
@@ -673,7 +678,10 @@ final class MeetingAgent: ObservableObject {
                 // Everything from a [TASK: …] line on is for the app, not the meeting.
                 if full.contains("[TASK") || full.contains("[SHARE") || full.contains("[STOP-SHARE") { taskPart = true }
                 if taskPart { continue }
-                for sentence in splitter.push(piece) { app.pipeline.say(sentence); spokenThisTurn = true }
+                for sentence in splitter.push(piece) {
+                    if !spokenThisTurn { openMic() }
+                    app.pipeline.say(sentence); spokenThisTurn = true
+                }
             }
             if !silent, !holdForApproval, !Task.isCancelled, let rest = splitter.flush(), !rest.contains("[TASK"), !rest.contains("[SHARE"), !rest.contains("[STOP-SHARE") { app.pipeline.say(rest) }
         } catch {
@@ -873,7 +881,16 @@ final class MeetingAgent: ObservableObject {
         log("Handed back to the avatar.")
     }
 
+    /// Unmute the meeting *before* the voice starts: meeting apps take a moment to open the mic,
+    /// and a short line (like a greeting) would otherwise be over before anyone hears it.
+    private func openMic() {
+        guard app.settings.muteWhenNotSpeaking, muteControl, let platform, !takenOver else { return }
+        muteTask?.cancel()
+        MeetingJoiner.setMuted(false, platform: platform)
+    }
+
     private func speak(_ text: String, record: Bool) {
+        openMic()
         var splitter = SentenceSplitter()
         for s in splitter.push(text + " ") { app.pipeline.say(s) }
         if let rest = splitter.flush() { app.pipeline.say(rest) }
