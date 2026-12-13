@@ -57,6 +57,9 @@ struct AppSettings: Codable, Equatable {
     var greetOnJoin = true
     /// In a meeting you joined yourself: choosing DanielAvatar Camera brings the avatar in; your own camera takes it out.
     var autoTakeOverMeetings = true
+    /// With the meeting app's microphone set to the virtual mic: your real voice goes through it while you're on your
+    /// own camera, the avatar's voice while DanielAvatar Camera is chosen. One switch: the camera.
+    var voiceFollowsCamera = true
     /// The Teams account the avatar uses on this Mac (as shown in Teams' window titles). Blank = any meeting window.
     var avatarTeamsAccount = ""
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {

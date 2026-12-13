@@ -197,3 +197,41 @@ final class Passthrough: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
         avatar?.pushPassthrough(CIImage(cvPixelBuffer: pb))
     }
 }
+
+/// "Your voice follows the camera": with the meeting app's microphone set to the virtual mic once, this sends your
+/// real microphone into it whenever you're on your own camera, and stops the moment the avatar takes over.
+/// So switching the camera is the only switch — no microphone changes mid-call.
+@MainActor
+final class MicBridge {
+    private let engine = AVAudioEngine()
+    private let out = AudioOut()
+    private(set) var running = false
+
+    func start(virtualMic: AudioDeviceID) {
+        guard !running else { return }
+        // Your real microphone: the current default, unless that's the virtual mic itself.
+        let current = AudioDevices.all().first { $0.id == AudioDevices.defaultInput }
+        let real = (current.flatMap { $0.name.localizedCaseInsensitiveContains("BlackHole") ? nil : $0 }
+                    ?? AudioDevices.all().first { $0.inputs > 0 && $0.outputs == 0 && !$0.name.localizedCaseInsensitiveContains("BlackHole") })?.id
+        guard let real, let unit = engine.inputNode.audioUnit else { return }
+        var dev = real
+        AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+        out.setDevice(virtualMic)
+        let fmt = engine.inputNode.outputFormat(forBus: 0)
+        guard fmt.sampleRate > 0 else { return }
+        let sink = out
+        engine.inputNode.removeTap(onBus: 0)
+        engine.inputNode.installTap(onBus: 0, bufferSize: 512, format: fmt) { buffer, _ in sink.enqueue(buffer) }
+        do { try engine.start(); running = true; Diagnostics.log("[meeting] Your microphone → virtual mic (you're on your own camera)") }
+        catch { Diagnostics.log("[meeting] Couldn't send your microphone to the virtual mic: \(error.localizedDescription)") }
+    }
+
+    func stop() {
+        guard running else { return }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        out.stop()
+        running = false
+        Diagnostics.log("[meeting] Your microphone no longer goes to the virtual mic")
+    }
+}

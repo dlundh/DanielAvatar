@@ -38,6 +38,30 @@ enum AudioDevices {
     static var defaultInput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultInputDevice) }
     static var defaultOutput: AudioDeviceID { systemDevice(kAudioHardwarePropertyDefaultOutputDevice) }
 
+    /// True while an app (matched by bundle-ID prefix, helpers included) is recording audio — e.g. Teams during a call.
+    static func appIsCapturing(bundlePrefix: String) -> Bool {
+        func addr(_ sel: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+            AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        }
+        var a = addr(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size) == noErr, size > 0 else { return false }
+        var ids = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.size)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &a, 0, nil, &size, &ids) == noErr else { return false }
+        for id in ids {
+            var b = addr(kAudioProcessPropertyBundleID)
+            var name: Unmanaged<CFString>?
+            var ns = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            guard AudioObjectGetPropertyData(id, &b, 0, nil, &ns, &name) == noErr,
+                  let bid = name?.takeRetainedValue() as String?, bid.hasPrefix(bundlePrefix) else { continue }
+            var r = addr(kAudioProcessPropertyIsRunningInput)
+            var v: UInt32 = 0
+            var vs = UInt32(MemoryLayout<UInt32>.size)
+            if AudioObjectGetPropertyData(id, &r, 0, nil, &vs, &v) == noErr, v != 0 { return true }
+        }
+        return false
+    }
+
     // Crash safety: the Mac's microphone before a meeting switched it to the virtual mic, kept on disk
     // so a quit, crash or restart mid-meeting can put it back on the next launch.
     private static let savedMicKey = "micBeforeMeeting"

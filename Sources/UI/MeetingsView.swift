@@ -32,6 +32,12 @@ struct MeetingsView: View {
                     Text("Start or join a meeting in Teams yourself, then press this: the avatar joins in with its face and voice.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                Toggle("My voice follows the camera", isOn: $app.settings.voiceFollowsCamera)
+                    .help("Set the meeting app's microphone to \(app.settings.virtualMicName) once. While you're on your own camera, your real voice goes through it; when you pick DanielAvatar Camera, the avatar's voice does. DanielAvatar must be running for your voice to be heard.")
+                if app.settings.voiceFollowsCamera {
+                    Text("Set Teams' microphone to “\(app.settings.virtualMicName)” once. Then the camera is the only switch: your own camera = your voice, DanielAvatar Camera = the avatar's. Keep DanielAvatar open during those meetings, or Teams will hear silence.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("Step in when I choose “DanielAvatar Camera” in a meeting", isOn: $app.settings.autoTakeOverMeetings)
                     .help("In a meeting you've joined yourself, pick DanielAvatar Camera (and BlackHole 2ch as the microphone) and the avatar takes over within a few seconds. Switch back to your own camera and it steps out — you stay in the call.")
                 Toggle("Join every meeting that has a link automatically", isOn: $app.settings.autoJoinByDefault)

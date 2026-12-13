@@ -162,6 +162,10 @@ final class AppModel: ObservableObject {
         scheduler = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.checkAutoJoin() }
         }
+        // The camera switch should feel immediate.
+        cameraWatch = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.checkAvatarCamera() }
+        }
     }
 
     // MARK: Claude
@@ -497,10 +501,26 @@ final class AppModel: ObservableObject {
     private var lastViewers = 0
     private(set) var startedByCamera = false
 
+    let micBridge = MicBridge()
+
+    /// Your voice follows the camera: in a meeting where you're on your own camera and the avatar isn't speaking
+    /// for you, your real microphone goes into the virtual mic (which the meeting app uses as its microphone).
+    private func updateMicBridge(viewers: Int?) {
+        // In a call = Teams is recording audio (a meeting window can linger after a call; this can't).
+        let inMeeting = AudioDevices.appIsCapturing(bundlePrefix: "com.microsoft.teams")
+        let want = settings.voiceFollowsCamera && inMeeting && !meetingAgent.isActive && (viewers ?? 0) == 0
+        if want, !micBridge.running, let vmic = AudioDevices.find(settings.virtualMicName, output: true) {
+            micBridge.start(virtualMic: vmic.id)
+        } else if !want, micBridge.running {
+            micBridge.stop()
+        }
+    }
+
     private func checkAvatarCamera() {
+        updateMicBridge(viewers: VirtualCameraFeeder.viewers)
         guard settings.autoTakeOverMeetings, let viewers = VirtualCameraFeeder.viewers else { return }
         if viewers != lastViewers { lastViewers = viewers; cameraViewersSince = Date() }
-        let steady = Date().timeIntervalSince(cameraViewersSince) >= 3
+        let steady = Date().timeIntervalSince(cameraViewersSince) >= 1.5
         guard steady else { return }
         if viewers == 0 { leftMeetingWindow = nil }
         // After you press Leave in the avatar app, it stays out of that meeting until you pick the camera again.
@@ -516,8 +536,9 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private var cameraWatch: Timer?
+
     private func checkAutoJoin() async {
-        checkAvatarCamera()
         guard !meetingAgent.isActive else {
             if let m = meetingAgent.meeting, Date() > m.end.addingTimeInterval(120), meetingAgent.phase == .live {
                 await meetingAgent.leave()   // the meeting ran long past its end time

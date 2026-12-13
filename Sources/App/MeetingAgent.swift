@@ -107,6 +107,8 @@ final class MeetingAgent: ObservableObject {
         phase = .preparing
         muteControl = true
         windowMissingSince = nil
+        someoneWasHere = false
+        aloneSince = nil
         app.talk.stopSpeaking()
         if app.talk.handsFree { app.talk.toggleHandsFree() }
         log("Preparing for “\(m.title)”.")
@@ -244,11 +246,28 @@ final class MeetingAgent: ObservableObject {
                     await self.leave(pressLeave: false)
                     break
                 }
+                if self.everyoneElseLeft() {
+                    self.log("Everyone else has left, so the avatar is leaving too.")
+                    await self.leave(hangUp: true)
+                    break
+                }
                 await self.takeNotesIfDue()
                 self.askForContextIfNeeded()
                 self.announceIfQuiet()
             }
         }
+    }
+
+    /// Other people were here and now nobody is (the screen shows only the avatar, or "You're the only one here")
+    /// for 90 seconds: don't sit in an empty call. Never before anyone has joined — that's just waiting.
+    private var someoneWasHere = false
+    private var aloneSince: Date?
+    private func everyoneElseLeft() -> Bool {
+        guard phase == .live, !takenOver, !watcher.inLobby, let others = watcher.othersInCall else { aloneSince = nil; return false }
+        if others >= 1 { someoneWasHere = true; aloneSince = nil; return false }
+        guard someoneWasHere else { return false }
+        if aloneSince == nil { aloneSince = Date(); return false }
+        return Date().timeIntervalSince(aloneSince!) >= 90
     }
 
     /// You left (or the meeting ended) in the meeting app itself: its meeting window has been gone for a few seconds.
@@ -320,10 +339,12 @@ final class MeetingAgent: ObservableObject {
     }
 
     /// `pressLeave: false` — the avatar steps out but you stay in the call (you switched back to your camera).
-    func leave(pressLeave: Bool = true) async {
+    /// `hangUp` — also leave the call in the meeting app even if the avatar didn't open it (an empty call).
+    func leave(pressLeave: Bool = true, hangUp: Bool = false) async {
         guard isActive else { return }
         phase = .ending
-        if pressLeave, let p = meeting?.link?.platform { MeetingJoiner.leave(p) }
+        if hangUp, let p = platform ?? meeting?.link?.platform { MeetingJoiner.leave(p) }
+        else if pressLeave, let p = meeting?.link?.platform { MeetingJoiner.leave(p) }
         answering?.cancel()
         app.pipeline.silence()
         app.listener.stop()
