@@ -37,6 +37,7 @@ final class MeetingAgent: ObservableObject {
     @Published var oneOnOneOverride: Bool?
     /// Just you (the avatar) and one other person: it replies without waiting for your name.
     var isOneOnOne: Bool {
+        if isCallSession { return true }   // a direct call from you is always just the two of you
         if let o = oneOnOneOverride { return o }
         return app.settings.replyFreelyOneOnOne && !watcher.inLobby && watcher.othersInCall == 1
     }
@@ -119,7 +120,9 @@ final class MeetingAgent: ObservableObject {
         s.onToolActivity = { [weak self] name in Task { @MainActor in self?.activity = AppModel.describeTool(name) } }
         do {
             try s.start(app.claudeOptions(model: settings.meetingModel,
-                                          prompt: Persona.meetingPrompt(settings, meeting: m.context, knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .meetings, owner: settings.ownerName))))
+                                          prompt: isCallSession
+                                            ? Persona.callPrompt(settings, knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .everywhere, owner: settings.ownerName))
+                                            : Persona.meetingPrompt(settings, meeting: m.context, knowledge: app.knowledgeSummary + "\n\n" + app.memory.promptSection(for: .meetings, owner: settings.ownerName))))
             claude = s
         } catch {
             warn("Claude couldn't start: \(error.localizedDescription). The avatar will only listen.")
@@ -219,11 +222,13 @@ final class MeetingAgent: ObservableObject {
                 // Someone is really there: in the meeting (not the lobby) and either heard, or on screen for 5 s.
                 let heardSomeone = self.transcript.contains { $0.speaker == .participants }
                 let seenSomeone = (self.watcher.othersInCall ?? 0) >= 1 && Date().timeIntervalSince(self.watcher.othersSince) > 5
-                let someone = !self.watcher.inLobby && (seenSomeone || (heardSomeone && (self.watcher.othersInCall ?? 0) >= 1))
+                // A call from you is connected the moment it's answered: no need to wait to see you.
+                let someone = self.isCallSession || (!self.watcher.inLobby && (seenSomeone || (heardSomeone && (self.watcher.othersInCall ?? 0) >= 1)))
                 let quiet = Date().timeIntervalSince(self.lastHeardAt) > 1.5
                 guard someone, quiet, Date().timeIntervalSince(joined) > 3, !self.takenOver, !self.paused,
                       !self.app.pipeline.isSpeaking, self.answering == nil else { continue }
-                let line = self.isOneOnOne ? "Hey! Good to see you." : "Hi everyone!"
+                let line = self.isCallSession ? "Hey \(self.app.settings.ownerFirstName)! What's up?"
+                    : self.isOneOnOne ? "Hey! Good to see you." : "Hi everyone!"
                 self.lastAvatarTurn = Date()
                 // Open the mic first and give the meeting app a moment, so the whole hello is heard.
                 self.openMic()
@@ -523,8 +528,9 @@ final class MeetingAgent: ObservableObject {
         if isOneOnOne {
             ambiguousRemark = nil
             openQuestionTask?.cancel()
-            turnStatus = "One-on-one call: replying without waiting for your name."
+            turnStatus = isCallSession ? "Call with you: talking freely." : "One-on-one call: replying without waiting for your name."
             lastAvatarTurn = Date()
+            if isCallSession { await answer(with: claude, instruction: nil); return }
             await answer(with: claude, instruction: """
             This is a one-on-one call: only one other person is here, so they're talking to you. Reply naturally. \
             If the remark doesn't call for a reply (a filler like "mm-hm", or they're clearly still mid-thought), reply [SILENT].
@@ -689,7 +695,8 @@ final class MeetingAgent: ObservableObject {
     }
 
     private func answer(with claude: ClaudeSession, instruction: String?) async {
-        var prompt = "Transcript since your last turn:\n" + unsent.map { "PARTICIPANT: \($0)" }.joined(separator: "\n")
+        let who = isCallSession ? app.settings.ownerFirstName.uppercased() : "PARTICIPANT"
+        var prompt = (isCallSession ? "\(app.settings.ownerFirstName) said:\n" : "Transcript since your last turn:\n") + unsent.map { "\(who): \($0)" }.joined(separator: "\n")
         unsent.removeAll()
         if !ownerNotes.isEmpty {
             prompt += "\n\n" + ownerNotes.map { "OWNER NOTE: \($0)" }.joined(separator: "\n")
@@ -714,7 +721,9 @@ final class MeetingAgent: ObservableObject {
         // Greetings and small talk need no lookups — answer straight away.
         let last = transcript.last(where: { $0.speaker == .participants })?.text ?? ""
         if Self.isSmallTalk(last) {
-            prompt += "\n\n(This is small talk or a greeting: reply in a few words right away. Don't use any tools or look anything up.)"
+            prompt += isCallSession
+                ? "\n\n(Small talk: reply warmly and naturally right away and keep the conversation going. Don't use any tools.)"
+                : "\n\n(This is small talk or a greeting: reply in a few words right away. Don't use any tools or look anything up.)"
         }
         // If a lookup runs long with nothing said, say so once instead of going quiet.
         let holdOn = Task { @MainActor in
