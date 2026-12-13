@@ -40,9 +40,13 @@ struct SetupView: View {
                 Picker("Model for talking", selection: $app.settings.chatModel) { modelOptions }
                 Picker("Model in meetings", selection: $app.settings.meetingModel) { modelOptions }
                 Toggle("Use Apple's on-device model for instant decisions", isOn: $app.settings.useFastBrain)
-                TextField("Virtual microphone device", text: $app.settings.virtualMicName)
+                Picker("Virtual microphone (the avatar's voice goes here)", selection: $app.settings.virtualMicName) {
+                    ForEach(Self.loopbackDevices(current: app.settings.virtualMicName), id: \.self) { Text($0).tag($0) }
+                }
+                .help("A loopback device the meeting app uses as its microphone, such as BlackHole 2ch. Pick the same device as the microphone in Teams, Zoom or Meet.")
                 Stepper("Join \(app.settings.joinLeadSeconds) s before start", value: $app.settings.joinLeadSeconds, in: 0...300, step: 15)
-                Toggle("Play the avatar's voice on my speakers during meetings", isOn: $app.settings.monitorLocally)
+                Toggle("Also play the avatar's voice on this Mac during meetings", isOn: $app.settings.monitorLocally)
+                    .help("A copy for you to listen to. If your AirPods are shared with your phone, this can pull them over to the Mac.")
                 Text("DanielAvatar runs your own `claude` command (Claude Code), signed in with your Claude plan, so its answers count toward your plan's usage. It never reads or stores your Claude credentials.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("Brain & devices") }
@@ -59,6 +63,16 @@ struct SetupView: View {
         Text("Sonnet (fast)").tag("sonnet")
         Text("Opus (deepest)").tag("opus")
         Text("Haiku (fastest)").tag("haiku")
+    }
+
+    /// Devices that can both play and record — loopback drivers like BlackHole — listed first; the rest after.
+    static func loopbackDevices(current: String) -> [String] {
+        let all = AudioDevices.all()
+        let loopback = all.filter { $0.inputs > 0 && $0.outputs > 0 }.map(\.name)
+        let outputs = all.filter { $0.outputs > 0 && !loopback.contains($0.name) }.map(\.name)
+        var names = loopback + outputs
+        if !current.isEmpty, !names.contains(current) { names.insert(current, at: 0) }
+        return names
     }
 
     private func fixLabel(_ id: String) -> String {

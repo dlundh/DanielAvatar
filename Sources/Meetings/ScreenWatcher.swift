@@ -25,6 +25,7 @@ final class ScreenWatcher: ObservableObject {
         var others: Int?                   // how many other people seem to be in the call (nil = can't tell)
         var otherNamesake: String?         // someone else on the call with your first name
         var waiting = false                // still in the lobby / pre-join screen, or alone in the call
+        var ended = false                  // "You left the meeting", "Meeting ended", "Rejoin"…
     }
 
     @Published private(set) var reading = Reading()
@@ -44,6 +45,8 @@ final class ScreenWatcher: ObservableObject {
     @Published private(set) var namesakeInCall: String?
     /// In the lobby or on the pre-join screen: nobody can hear the avatar yet.
     @Published private(set) var inLobby = false
+    /// The meeting window shows that the call is over (you left in the meeting app, or it ended).
+    @Published private(set) var callEnded = false
     /// When the current people count was first seen (greet only once it has held a few seconds).
     private(set) var othersSince = Date.distantFuture
     private var pendingOthers: Int??
@@ -129,6 +132,7 @@ final class ScreenWatcher: ObservableObject {
                 (r.keys.isEmpty ? "No board or tickets on screen." : "Some tickets are visible.")
         }
         countPeople(lines, into: &r)
+        if callEnded != r.ended { callEnded = r.ended; if r.ended { Diagnostics.log("[meeting] The meeting window says the call is over") } }
         if inLobby != r.waiting { inLobby = r.waiting; Diagnostics.log("[meeting] \(r.waiting ? "Waiting to be let in (lobby or pre-join screen)" : "In the meeting") ") }
         if pendingOthers == .some(r.others) { if othersInCall != r.others { othersSince = Date(); othersInCall = r.others; Diagnostics.log("[meeting] People in the call besides the avatar: \(r.others.map(String.init) ?? "unknown") (\(r.people.joined(separator: ", ")))") } }
         pendingOthers = .some(r.others)
@@ -155,6 +159,11 @@ extension ScreenWatcher {
     fileprivate func countPeople(_ lines: [String], into r: inout Reading) {
         // Lobby, pre-join screen or an empty call: there's nobody to talk to yet.
         let lower = lines.joined(separator: " ").lowercased()
+        let endedPhrases = ["you left the meeting", "you left the call", "meeting ended", "meeting has ended", "call ended",
+                            "the call has ended", "you've left", "you have left", "how was the call", "how was your call",
+                            "rate your call", "this meeting has been ended", "removed from the meeting"]
+        r.ended = endedPhrases.contains(where: lower.contains) || (lower.contains("rejoin") && !lower.contains("leave"))
+        if r.ended { r.others = 0; return }
         let lobby = ["let you in soon", "should let you in", "waiting for someone to let you in", "you're in the lobby", "in the lobby",
                      "asking to be let in", "will let you in", "waiting for the host", "please wait, the meeting host", "ready to join?",
                      "choose your video and audio options", "join now"]

@@ -457,13 +457,16 @@ final class AppModel: ObservableObject {
 
     /// The title of a Teams meeting window that's open on this Mac right now (nil if none).
     /// Teams' own views are titled "Chat | …", "Calendar | …"; a meeting window is titled after the meeting.
-    static func openMeetingWindowTitle(_ platform: MeetingPlatform = .teams) -> String? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
+    /// `onScreenOnly: false` also finds a minimized meeting window or one on another desktop.
+    static func openMeetingWindowTitle(_ platform: MeetingPlatform = .teams, onScreenOnly: Bool = true) -> String? {
+        let options: CGWindowListOption = onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.optionAll, .excludeDesktopElements]
+        guard let list = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else { return nil }
         let views: Set<String> = ["chat", "calendar", "activity", "teams", "meet", "calls", "files", "apps", "people", "copilot",
                                   "communities", "onedrive", "microsoft teams", "settings", "assignments", "help", ""]
         let pids = Set(NSWorkspace.shared.runningApplications.filter { platform.bundleIDs.contains($0.bundleIdentifier ?? "") }.map(\.processIdentifier))
         for w in list {
             guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  (w[kCGWindowLayer as String] as? Int ?? 0) == 0,
                   let title = w[kCGWindowName as String] as? String, !title.isEmpty,
                   let b = w[kCGWindowBounds as String] as? [String: CGFloat], (b["Width"] ?? 0) > 400, (b["Height"] ?? 0) > 300 else { continue }
             let head = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? ""

@@ -106,6 +106,7 @@ final class MeetingAgent: ObservableObject {
         takenOver = false
         phase = .preparing
         muteControl = true
+        windowMissingSince = nil
         app.talk.stopSpeaking()
         if app.talk.handsFree { app.talk.toggleHandsFree() }
         log("Preparing for “\(m.title)”.")
@@ -238,11 +239,27 @@ final class MeetingAgent: ObservableObject {
             while self.phase == .live {
                 try? await Task.sleep(for: .seconds(5))
                 guard self.phase == .live else { break }
+                if self.meetingWindowGone() {
+                    self.log("The meeting ended in \(self.platform?.label ?? "the meeting app").")
+                    await self.leave(pressLeave: false)
+                    break
+                }
                 await self.takeNotesIfDue()
                 self.askForContextIfNeeded()
                 self.announceIfQuiet()
             }
         }
+    }
+
+    /// You left (or the meeting ended) in the meeting app itself: its meeting window has been gone for a few seconds.
+    private var windowMissingSince: Date?
+    private func meetingWindowGone() -> Bool {
+        guard phase == .live else { return false }
+        // Teams keeps the window after you leave, showing "You left the meeting / Rejoin": read that too.
+        let over = watcher.callEnded || (platform == .teams && AppModel.openMeetingWindowTitle(.teams, onScreenOnly: false) == nil)
+        if !over { windowMissingSince = nil; return false }
+        if windowMissingSince == nil { windowMissingSince = Date(); return false }
+        return Date().timeIntervalSince(windowMissingSince!) >= 6
     }
 
     private func takeNotesIfDue(force: Bool = false) async {
