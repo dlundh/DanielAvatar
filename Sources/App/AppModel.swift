@@ -17,6 +17,8 @@ final class AppModel: ObservableObject {
     /// Avatar level, XP and unlocks (see AvatarProgress), and the latest improvement to celebrate.
     @Published private(set) var progress = AvatarProgress(xp: 0, level: 1, levelFloor: 0, nextLevelAt: 100, unlocks: [], version: 1)
     @Published var levelUp: LevelUp?
+    /// True while the realistic avatar is starting (the Talk view shows a calm "waking up" state).
+    @Published private(set) var avatarWaking = false
     private var progressWatch: AnyCancellable?
 
     let engine = LocalEngine()
@@ -68,6 +70,8 @@ final class AppModel: ObservableObject {
         avatar.frameSinks.append { pb in feeder.push(pb) }
         avatar.setInitials(from: settings.ownerName)
         loadPortrait()
+        // The realistic avatar takes a little while to start: show the calm waiting state from the first frame.
+        if settings.renderer == .neural, !settings.portraitPath.isEmpty { avatar.setWaking(true); avatarWaking = true }
         avatar.start()
         training.engine = engine
         performance.app = self
@@ -270,6 +274,8 @@ final class AppModel: ObservableObject {
     /// with natural idle motion between sentences and speech spliced in as it's spoken.
     func prepareNeural(restart: Bool = false) async {
         guard !settings.portraitPath.isEmpty else { neuralStatus = "Choose a photo or record a Face Lab session first."; return }
+        if !avatar.isLive { avatar.setWaking(true); avatarWaking = true }
+        defer { if !avatar.isLive { avatar.setWaking(false) }; avatarWaking = false }
         guard await engine.ensureRunning(), engine.avatarAvailable else {
             neuralStatus = "Install the local AI engine below to use the realistic avatar."
             return

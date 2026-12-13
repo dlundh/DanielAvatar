@@ -39,6 +39,11 @@ final class AvatarEngine: @unchecked Sendable {
     private var placeholderDisc: CIImage?
     private var level: CGFloat = 0
     private var live: LiveStream?
+    /// While the realistic avatar starts up: a calm, softly blurred still (no fake blinking), then a crossfade
+    /// into the live face the moment it's ready.
+    private var waking = false
+    private var wakingImage: CIImage?
+    private var liveSince: CFTimeInterval = 0
 
     /// Display statistics since the last `takeStats()` (for the resources overlay and the performance governor).
     struct DisplayStats { var frames = 0; var renderMs = 0.0; var late = 0; var since = CACurrentMediaTime() }
@@ -57,6 +62,13 @@ final class AvatarEngine: @unchecked Sendable {
         lock.lock()
         live?.stop()
         live = stream
+        if stream != nil { liveSince = CACurrentMediaTime(); waking = false }
+        lock.unlock()
+    }
+
+    func setWaking(_ on: Bool) {
+        lock.lock()
+        waking = on
         lock.unlock()
     }
 
@@ -86,7 +98,11 @@ final class AvatarEngine: @unchecked Sendable {
         cachedBackground = nil
         idleFrames = nil
         hasPortrait = image != nil
+        wakingImage = nil
         guard let image else { return false }
+        let still = CIImage(cgImage: image)
+        wakingImage = still.clampedToExtent().applyingGaussianBlur(sigma: 5).cropped(to: still.extent)
+            .applyingFilter("CIColorControls", parameters: [kCIInputBrightnessKey: -0.06, kCIInputSaturationKey: 0.85])
         return puppet.load(image)
     }
 
@@ -156,6 +172,7 @@ final class AvatarEngine: @unchecked Sendable {
         let badgeImage = badge
         let portraitSet = hasPortrait
         let liveStream = live
+        let isWaking = waking, wakeImage = wakingImage, sinceLive = now - liveSince
         lock.unlock()
 
         var subject: CIImage?
@@ -164,7 +181,20 @@ final class AvatarEngine: @unchecked Sendable {
         } else if let liveStream {
             // Realistic mode: show the stream; until frames arrive, show your still photo — never the
             // simple built-in jaw animation.
-            subject = liveStream.image(at: Date().timeIntervalSince1970)
+            if !liveStream.hasFrames, let wakeImage {
+                // Connected, first frames still on their way: keep the waiting still.
+                subject = wakeImage
+                lock.lock(); liveSince = now; lock.unlock()
+            } else {
+                subject = liveStream.image(at: Date().timeIntervalSince1970)
+            }
+            // Fade in from the waiting still instead of cutting.
+            if liveStream.hasFrames, sinceLive < 0.8, let wakeImage, let live = subject {
+                let p = Float(max(0, min(1, sinceLive / 0.8)))
+                subject = wakeImage.applyingFilter("CIDissolveTransition", parameters: [kCIInputTargetImageKey: live, kCIInputTimeKey: p])
+            }
+        } else if isWaking, portraitSet, let wakeImage {
+            subject = wakeImage
         } else {
             let t = now - t0
             var mouth: Float = 0

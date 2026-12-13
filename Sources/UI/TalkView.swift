@@ -21,6 +21,18 @@ struct TalkView: View {
                 AvatarPreview(engine: app.avatar, fill: true)
                     .frame(width: videoWidth, height: videoHeight)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
+                    .overlay {
+                        if app.avatarWaking {
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Waking up your avatar…").font(.callout.weight(.medium))
+                            }
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .transition(.opacity)
+                        }
+                    }
+                    .animation(.easeInOut(duration: 0.4), value: app.avatarWaking)
                     .overlay(alignment: .bottomLeading) {
                         if pipeline.isSpeaking { StatusPill(text: "Speaking", color: .teal).padding(10) }
                         else if talk.thinking { StatusPill(text: talk.activity.isEmpty ? "Thinking…" : talk.activity, color: .orange).padding(10) }
