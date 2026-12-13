@@ -7,6 +7,8 @@ struct DanielAvatarApp: App {
     var body: some Scene {
         WindowGroup("DanielAvatar") {
             RootView()
+                // Every text field gets a visible box (forms otherwise show fields as bare text).
+                .textFieldStyle(.roundedBorder)
                 .environmentObject(app)
                 .environmentObject(app.talk)
                 .environmentObject(app.meetingAgent)

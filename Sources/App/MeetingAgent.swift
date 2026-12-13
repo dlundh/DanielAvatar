@@ -33,6 +33,13 @@ final class MeetingAgent: ObservableObject {
     /// Someone asked to see the work; waiting for the owner to approve (unless auto-approve is on).
     struct ShareRequest: Equatable { var taskID: UUID; var title: String; var asked: String; var at = Date() }
     @Published private(set) var shareRequest: ShareRequest?
+    /// Owner's override from the console: true = treat as one-on-one, false = group, nil = work it out from the screen.
+    @Published var oneOnOneOverride: Bool?
+    /// Just you (the avatar) and one other person: it replies without waiting for your name.
+    var isOneOnOne: Bool {
+        if let o = oneOnOneOverride { return o }
+        return app.settings.replyFreelyOneOnOne && watcher.othersInCall == 1
+    }
     /// Why the avatar is (or isn't) speaking up right now, in plain words.
     @Published private(set) var turnStatus = "Listening. It speaks only when someone addresses you."
     /// A remark that used only your first name while someone else shares it, waiting for you to decide.
@@ -151,6 +158,9 @@ final class MeetingAgent: ObservableObject {
         // 3b. Turn awareness: who you are on screen, and which tickets are yours (to recognise your turn on a board).
         watcher.ownerNames = settings.ownerFullNames + [settings.ownerName]
         watcher.colleagueNames = settings.colleaguesWithMyName
+        watcher.selfName = settings.ownerName
+        watcher.firstName = settings.ownerFirstName
+        oneOnOneOverride = nil
         watcher.ownerTickets = []
         watcher.onFocusChange = { [weak self] focus, reading in self?.screenFocusChanged(focus, reading) }
         if let s = claude {
@@ -362,7 +372,9 @@ final class MeetingAgent: ObservableObject {
 
         // 1. How (if at all) the remark names you.
         let addressing = Addressing.analyze(latest, firstName: s.ownerFirstName, fullNames: s.ownerFullNames)
-        let shared = !s.colleaguesWithMyName.isEmpty || sharesFirstNameWithAttendee
+        // Someone else with your first name is in this meeting (invite list, a name on screen, or named in Setup).
+        let shared = sharesFirstNameWithAttendee || watcher.namesakeInCall != nil
+            || (!s.colleaguesWithMyName.isEmpty && (watcher.othersInCall ?? 2) > 1)
         let screenSaysMe = watcher.ownerFocused(within: 25)
         let screenSaysOther = watcher.otherFocused(within: 25)
         let handsOver = Addressing.handsOverTurn(latest) || latest.contains("?")
@@ -374,7 +386,20 @@ final class MeetingAgent: ObservableObject {
             return
         }
 
-        // 2. Decide. Silence is the default: it only speaks when it's clearly being spoken to.
+        // 2. One-on-one: with only one other person there, everything they say is to you — no name needed.
+        if isOneOnOne {
+            ambiguousRemark = nil
+            openQuestionTask?.cancel()
+            turnStatus = "One-on-one call: replying without waiting for your name."
+            lastAvatarTurn = Date()
+            await answer(with: claude, instruction: """
+            This is a one-on-one call: only one other person is here, so they're talking to you. Reply naturally. \
+            If the remark doesn't call for a reply (a filler like "mm-hm", or they're clearly still mid-thought), reply [SILENT].
+            """)
+            return
+        }
+
+        // 3. Group call. Silence is the default: it only speaks when it's clearly being spoken to.
         var respond = false
         var standup = false
         switch addressing {
@@ -393,7 +418,7 @@ final class MeetingAgent: ObservableObject {
                 turnStatus = "Heard “\(s.ownerFirstName)”, but the screen shows the other \(s.ownerFirstName)'s tickets: staying quiet."
             } else {
                 ambiguousRemark = latest
-                turnStatus = "Heard “\(s.ownerFirstName)” but it isn't clear it's you: waiting for you (Answer in the console)."
+                turnStatus = "Heard “\(s.ownerFirstName)”, but there's more than one \(s.ownerFirstName) here: waiting for your full name, “\(s.ownerFullNames.last ?? s.ownerName)”, or your tickets on screen (or press Answer)."
                 log("Someone said “\(s.ownerFirstName)” — not sure it's you, so staying quiet. Press Answer if it is.")
             }
         case .notNamed:

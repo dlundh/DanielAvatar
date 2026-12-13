@@ -110,7 +110,7 @@ struct SourceRow: View {
                 Text(source.name).font(.headline)
                 Text(source.remoteURL.isEmpty ? source.localPath : source.remoteURL).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 TextField("What is this? (helps the avatar)", text: $notes, onCommit: { knowledge.setNotes(source.id, notes) })
-                    .textFieldStyle(.plain).font(.caption)
+                    .font(.caption)
                 Text(source.lastIndexed.map { "\(source.chunkCount) passages · indexed \($0.formatted(.relative(presentation: .named)))" } ?? "Not indexed yet")
                     .font(.caption2).foregroundStyle(.tertiary)
             }

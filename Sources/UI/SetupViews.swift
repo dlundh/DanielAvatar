@@ -85,6 +85,9 @@ struct PersonaView: View {
             } header: { Text("Who the avatar is") }
             Section {
                 TextEditor(text: $app.settings.standInRules).font(.callout).frame(minHeight: 110)
+                    .scrollContentBackground(.hidden).padding(6)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.secondary.opacity(0.45)))
                 Picker("Speak up", selection: $app.settings.respondPolicy) {
                     ForEach(AppSettings.RespondPolicy.allCases) { Text($0.label).tag($0) }
                 }
@@ -94,6 +97,7 @@ struct PersonaView: View {
             Section {
                 TextField("Other names people use for you", text: $app.settings.ownerAliases, prompt: Text("Daniel Lundh, Lundh, DL"))
                 TextField("Colleagues with your first name", text: $app.settings.sameFirstNameColleagues, prompt: Text("e.g. Daniel Smith"))
+                Toggle("In a call with just one other person, reply without waiting for my name", isOn: $app.settings.replyFreelyOneOnOne)
                 Text("A full name or alias always counts as you. When someone shares your first name, a bare “\(app.settings.ownerFirstName)” isn't enough: the avatar also looks at the shared screen (whose tickets the board shows, whose name is on it) and stays quiet when it isn't clearly you, so you can answer from the console.")
                     .font(.caption).foregroundStyle(.secondary)
             } header: { Text("How people address you") }

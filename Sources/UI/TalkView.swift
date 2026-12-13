@@ -122,6 +122,7 @@ struct TalkView: View {
                         .lineLimit(1...4)
                         .focused($focused)
                         .onSubmit(send)
+                        .inputBox(focused: focused)
                     Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.title2) }
                         .buttonStyle(.plain)
                         .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty)

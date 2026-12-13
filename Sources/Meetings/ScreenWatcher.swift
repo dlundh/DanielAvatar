@@ -21,6 +21,9 @@ final class ScreenWatcher: ObservableObject {
         var ownerNameVisible = false
         var colleagueNameVisible = false
         var summary = "Nothing read from the screen yet."
+        var people: [String] = []          // name labels on the participant tiles (may include your own)
+        var others: Int?                   // how many other people seem to be in the call (nil = can't tell)
+        var otherNamesake: String?         // someone else on the call with your first name
     }
 
     @Published private(set) var reading = Reading()
@@ -32,6 +35,13 @@ final class ScreenWatcher: ObservableObject {
     var ownerNames: [String] = []         // full name and aliases ("Daniel Lundh", "Lundh", "DL")
     var colleagueNames: [String] = []     // people who share the owner's first name
     var onFocusChange: ((Focus, Reading) -> Void)?
+    /// The avatar's own display name in the meeting app (its tile label is not another person).
+    var selfName = ""
+    var firstName = ""
+    /// Smoothed: changes only after two readings agree, so a flicker doesn't flip the reply rules.
+    @Published private(set) var othersInCall: Int?
+    @Published private(set) var namesakeInCall: String?
+    private var pendingOthers: Int??
 
     private var busy = false
     private var lastRun = Date.distantPast
@@ -113,9 +123,64 @@ final class ScreenWatcher: ObservableObject {
             r.summary = r.boardLike ? "A board is shared, but it isn't clear whose tickets these are." :
                 (r.keys.isEmpty ? "No board or tickets on screen." : "Some tickets are visible.")
         }
+        countPeople(lines, into: &r)
+        if pendingOthers == .some(r.others) { if othersInCall != r.others { othersInCall = r.others; Diagnostics.log("[meeting] People in the call besides the avatar: \(r.others.map(String.init) ?? "unknown") (\(r.people.joined(separator: ", ")))") } }
+        pendingOthers = .some(r.others)
+        if let n = r.otherNamesake { namesakeInCall = n }
         let changed = r.focus != reading.focus
         reading = r
         if changed { onFocusChange?(r.focus, r) }
+    }
+}
+
+extension ScreenWatcher {
+    private static let uiWords: Set<String> = ["chat", "people", "react", "reactions", "view", "rooms", "apps", "more", "camera", "mic",
+        "share", "leave", "record", "recording", "microsoft", "teams", "meeting", "join", "mute", "unmute", "raise", "hand", "edit",
+        "window", "help", "file", "options", "settings", "participants", "invite", "copy", "link", "everyone", "spotlight", "pin",
+        "gallery", "together", "speaker", "focus", "captions", "transcript", "notes", "whiteboard", "breakout", "end", "call",
+        "zoom", "google", "meet", "present", "presenting", "is", "you", "your", "the", "and", "of", "to", "in", "for", "with",
+        "waiting", "lobby", "admit", "start", "stop", "video", "audio", "screen", "new", "today", "tomorrow", "story", "points",
+        "progress", "done", "review", "backlog", "sprint", "board", "epic", "filters", "quick", "ready", "qa", "status", "assignee"]
+
+    /// Participant tiles carry a name label ("Daniel Lundh", "Alex Kim (Guest)"). Count them to tell a one-on-one
+    /// from a group call. Readings while a busy screen is shared are skipped (too much other text).
+    fileprivate func countPeople(_ lines: [String], into r: inout Reading) {
+        // An explicit count, when the app shows one ("3 participants", "People (3)", "In this meeting (3)").
+        let joined = lines.joined(separator: "\n")
+        for pattern in [#"(?i)\b(\d{1,3})\s+participants?\b"#, #"(?i)\bpeople\s*\(?(\d{1,3})\)?"#, #"(?i)in this meeting\s*\((\d{1,3})\)"#] {
+            if let m = joined.range(of: pattern, options: .regularExpression),
+               let n = Int(joined[m].filter(\.isNumber)), n >= 1, n < 500 {
+                r.others = n - 1
+            }
+        }
+        let busyScreen = r.boardLike || lines.count > 45
+        var names: [String] = []
+        var overflow = 0
+        for raw in lines {
+            var line = raw.trimmingCharacters(in: .whitespaces)
+            if let m = line.range(of: #"^\+(\d{1,3})$"#, options: .regularExpression) { overflow += Int(line[m].dropFirst()) ?? 0; continue }
+            line = line.replacingOccurrences(of: #"\s*\((guest|external|organizer|presenter|host|me|you)\)"#, with: "", options: [.regularExpression, .caseInsensitive])
+            let words = line.split(separator: " ")
+            guard (2...4).contains(words.count), line.count <= 40 else { continue }
+            let looksLikeName = words.allSatisfy { w in
+                guard let f = w.first, f.isUppercase, f.isLetter else { return false }
+                return w.allSatisfy { $0.isLetter || $0 == "-" || $0 == "'" || $0 == "." } && !Self.uiWords.contains(w.lowercased())
+            }
+            if looksLikeName { names.append(line) }
+        }
+        r.people = names
+        let first = firstName.lowercased()
+        let mine = Set(ownerNames.map { $0.lowercased() } + [selfName.lowercased()])
+        r.otherNamesake = names.first { n in
+            let l = n.lowercased()
+            return !first.isEmpty && l.hasPrefix(first + " ") && !mine.contains(l)
+        }
+        guard r.others == nil, !busyScreen else { if busyScreen && r.others == nil { r.others = othersInCall }; return }
+        guard !names.isEmpty else { return }
+        // Your own tile may be labelled with your name; don't count it as another person.
+        let selfCount = names.filter { $0.lowercased() == selfName.lowercased() }.count
+        let others = names.count - (selfCount >= 1 && names.count >= 2 ? 1 : 0) + overflow
+        r.others = max(1, others)
     }
 }
 

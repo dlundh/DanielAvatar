@@ -51,6 +51,8 @@ struct AppSettings: Codable, Equatable {
     var scheduledLinks: [ScheduledLink] = []
     /// Also list meeting invitations found in Apple Mail (texts with a join link and a time, e.g. personal Teams invites).
     var findInvitesInMail = false
+    /// In a call with just one other person, reply without waiting for your name.
+    var replyFreelyOneOnOne = true
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
         case addressed, smart, questions, conversational
         var id: String { rawValue }
@@ -97,7 +99,12 @@ struct AppSettings: Codable, Equatable {
     /// Unambiguous names for the owner: full name plus aliases.
     var ownerFullNames: [String] {
         var names = ownerAliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        if ownerName.contains(" ") { names.insert(ownerName, at: 0) }
+        if ownerName.contains(" ") {
+            names.insert(ownerName, at: 0)
+            // "Daniel L" (how people tell two Daniels apart).
+            let parts = ownerName.split(separator: " ")
+            if let last = parts.last?.first, parts.count >= 2 { names.append("\(parts[0]) \(last)") }
+        }
         return names
     }
     var ownerFirstName: String { ownerName.split(separator: " ").first.map(String.init) ?? ownerName }

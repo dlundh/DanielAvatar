@@ -247,6 +247,18 @@ private struct TurnAwareness: View {
                     Text("· knows your \(watcher.ownerTickets.count) tickets").font(.caption).foregroundStyle(.secondary)
                 }
             }
+            HStack(spacing: 8) {
+                Image(systemName: "person.2").foregroundStyle(.secondary)
+                Text(peopleText).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Picker("", selection: $agent.oneOnOneOverride) {
+                    Text("Auto").tag(Bool?.none)
+                    Text("One-on-one").tag(Bool?.some(true))
+                    Text("Group").tag(Bool?.some(false))
+                }
+                .pickerStyle(.segmented).labelsHidden().frame(width: 240)
+                .help("One-on-one: replies without waiting for your name. Group: waits to be addressed. Auto: decides from the people on screen.")
+            }
             if let remark = agent.ambiguousRemark {
                 HStack {
                     Text("“\(remark.prefix(90))” — was that meant for you?").font(.callout)
@@ -260,6 +272,17 @@ private struct TurnAwareness: View {
         }
         .padding(10)
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var peopleText: String {
+        let mode = agent.isOneOnOne ? "one-on-one: it replies without your name" : "waits for your name"
+        var t: String
+        switch watcher.othersInCall {
+        case .none: t = "Can't tell yet how many people are in the call — \(mode)"
+        case .some(let n): t = "\(n) other \(n == 1 ? "person" : "people") in the call — \(mode)"
+        }
+        if let d = watcher.namesakeInCall { t += " · another \(d.split(separator: " ").first ?? "") is here (\(d)): needs your full name" }
+        return t
     }
 
     private var icon: String {
