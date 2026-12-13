@@ -37,6 +37,7 @@ struct ConsoleView: View {
                             .padding(10)
                     }
                     .frame(minHeight: 280)
+                    TurnAwareness(watcher: agent.watcher)
                     controls
                     if !agent.drafts.isEmpty { draftsView }
                     noteBox
@@ -184,6 +185,59 @@ struct ConsoleView: View {
         case .avatar: return .teal
         case .owner: return .purple
         case .system: return .secondary
+        }
+    }
+}
+
+/// Whose turn it is, as the avatar understands it from what's said and what's on the shared screen.
+private struct TurnAwareness: View {
+    @EnvironmentObject var agent: MeetingAgent
+    @ObservedObject var watcher: ScreenWatcher
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: icon).foregroundStyle(color)
+                Text(agent.turnStatus).font(.callout.weight(.medium))
+                Spacer()
+            }
+            HStack(spacing: 8) {
+                Image(systemName: "rectangle.on.rectangle").foregroundStyle(.secondary)
+                Text(watcher.reading.summary).font(.caption).foregroundStyle(.secondary)
+                if !watcher.ownerTickets.isEmpty {
+                    Text("· knows your \(watcher.ownerTickets.count) tickets").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if let remark = agent.ambiguousRemark {
+                HStack {
+                    Text("“\(remark.prefix(90))” — was that meant for you?").font(.callout)
+                    Spacer()
+                    Button("Answer") { agent.answerAmbiguous() }.buttonStyle(.borderedProminent)
+                    Button("Not me") { agent.dismissAmbiguous() }
+                }
+                .padding(8)
+                .background(Color.orange.opacity(0.15), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+        .padding(10)
+        .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var icon: String {
+        if agent.ambiguousRemark != nil { return "questionmark.circle.fill" }
+        switch watcher.reading.focus {
+        case .owner: return "person.crop.circle.badge.checkmark"
+        case .someoneElse: return "person.crop.circle.badge.xmark"
+        case .none: return "ear"
+        }
+    }
+
+    private var color: Color {
+        if agent.ambiguousRemark != nil { return .orange }
+        switch watcher.reading.focus {
+        case .owner: return .green
+        case .someoneElse: return .secondary
+        case .none: return .blue
         }
     }
 }

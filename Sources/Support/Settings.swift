@@ -53,6 +53,16 @@ struct AppSettings: Codable, Equatable {
         }
     }
 
+    /// Other ways people refer to the owner that are unambiguous ("Daniel Lundh", "Lundh", "DL"), comma-separated.
+    var ownerAliases = ""
+    /// Colleagues who share the owner's first name ("Daniel Smith"), comma-separated. Then a bare first name
+    /// isn't enough to answer: the avatar waits for a clearer cue (full name, the shared board, the context).
+    var sameFirstNameColleagues = ""
+    /// Keep the meeting mic muted except while the avatar is actually speaking.
+    var muteWhenNotSpeaking = true
+    /// In stand-ups, give an update when the shared board turns to your tickets.
+    var standupMode = true
+
     // Devices
     var virtualMicName = "BlackHole 2ch"
 
@@ -61,9 +71,27 @@ struct AppSettings: Codable, Equatable {
     var enabledMCPServers: [String] = []
 
     static func load() -> AppSettings {
-        guard let data = try? Data(contentsOf: Paths.settingsFile),
-              let s = try? JSONDecoder().decode(AppSettings.self, from: data) else { return AppSettings() }
+        guard let data = try? Data(contentsOf: Paths.settingsFile) else { return AppSettings() }
+        if let s = try? JSONDecoder().decode(AppSettings.self, from: data) { return s }
+        // Settings saved by an older version lack newer keys: keep everything saved, add defaults for the rest.
+        guard let saved = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let defaultsData = try? JSONEncoder().encode(AppSettings()),
+              var merged = (try? JSONSerialization.jsonObject(with: defaultsData)) as? [String: Any] else { return AppSettings() }
+        for (k, v) in saved { merged[k] = v }
+        guard let mergedData = try? JSONSerialization.data(withJSONObject: merged),
+              let s = try? JSONDecoder().decode(AppSettings.self, from: mergedData) else { return AppSettings() }
         return s
+    }
+
+    /// Unambiguous names for the owner: full name plus aliases.
+    var ownerFullNames: [String] {
+        var names = ownerAliases.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if ownerName.contains(" ") { names.insert(ownerName, at: 0) }
+        return names
+    }
+    var ownerFirstName: String { ownerName.split(separator: " ").first.map(String.init) ?? ownerName }
+    var colleaguesWithMyName: [String] {
+        sameFirstNameColleagues.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
     func save() {

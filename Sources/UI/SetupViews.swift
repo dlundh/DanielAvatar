@@ -87,7 +87,15 @@ struct PersonaView: View {
                 Picker("Speak up", selection: $app.settings.respondPolicy) {
                     ForEach(AppSettings.RespondPolicy.allCases) { Text($0.label).tag($0) }
                 }
+                Toggle("Keep the meeting mic muted except while the avatar is speaking", isOn: $app.settings.muteWhenNotSpeaking)
+                Toggle("Stand-ups: give my update when the shared board shows my tickets", isOn: $app.settings.standupMode)
             } header: { Text("Rules in meetings") }
+            Section {
+                TextField("Other names people use for you", text: $app.settings.ownerAliases, prompt: Text("Daniel Lundh, Lundh, DL"))
+                TextField("Colleagues with your first name", text: $app.settings.sameFirstNameColleagues, prompt: Text("e.g. Daniel Smith"))
+                Text("A full name or alias always counts as you. When someone shares your first name, a bare “\(app.settings.ownerFirstName)” isn't enough: the avatar also looks at the shared screen (whose tickets the board shows, whose name is on it) and stays quiet when it isn't clearly you, so you can answer from the console.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("How people address you") }
             Section {
                 TextField("What it says when it joins", text: $app.settings.disclosureLine, axis: .vertical).lineLimit(2...3)
                 Text("Spoken once when disclosure is on for that meeting, along with an “AI stand-in” badge on the video. Many workplaces and some laws require telling people they're talking to an AI or being transcribed; keep it on unless you're sure it isn't needed.")

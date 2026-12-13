@@ -30,6 +30,16 @@ final class MeetingAgent: ObservableObject {
     @Published var paused = false
     @Published private(set) var disclose = true
     @Published private(set) var warnings: [String] = []
+    /// Why the avatar is (or isn't) speaking up right now, in plain words.
+    @Published private(set) var turnStatus = "Listening. It speaks only when someone addresses you."
+    /// A remark that used only your first name while someone else shares it, waiting for you to decide.
+    @Published private(set) var ambiguousRemark: String?
+
+    /// Reads the shared screen (boards, names) for context about whose turn it is.
+    let watcher = ScreenWatcher()
+    private var lastAvatarTurn = Date.distantPast
+    private var platform: MeetingPlatform?
+    private var muteTask: Task<Void, Never>?
 
     private unowned let app: AppModel
     private var claude: ClaudeSession?
@@ -106,15 +116,37 @@ final class MeetingAgent: ObservableObject {
             }
         }
 
+        // 3b. Turn awareness: who you are on screen, and which tickets are yours (to recognise your turn on a board).
+        watcher.ownerNames = settings.ownerFullNames + [settings.ownerName]
+        watcher.colleagueNames = settings.colleaguesWithMyName
+        watcher.ownerTickets = []
+        watcher.onFocusChange = { [weak self] focus, reading in self?.screenFocusChanged(focus, reading) }
+        if let s = claude {
+            Task { @MainActor in
+                let text = (try? await s.complete("""
+                Not spoken: list the keys of the Jira issues assigned to me that aren't done (current sprint first),                 comma-separated, keys only, nothing else. If you can't reach Jira, reply NONE.
+                """)) ?? ""
+                let keys = text.matches(of: /[A-Z][A-Z0-9]{1,9}-\d{1,6}/).map { String($0.output) }
+                if !keys.isEmpty, self.isActive {
+                    self.watcher.ownerTickets = Set(keys)
+                    self.log("Knows your \(keys.count) open tickets, to recognise your turn on a shared board.")
+                }
+            }
+        }
+
         // 4. Join.
         phase = .joining
         if let link = m.link {
+            platform = link.platform
             await MeetingJoiner.join(link) { [weak self] msg in self?.log(msg) }
             await startCapture(link.platform)
+            if settings.muteWhenNotSpeaking { ensureMuted(retries: 10) }
         } else {
             warn("This event has no Teams, Zoom or Meet link.")
         }
         phase = .live
+        // Unmute only for as long as the avatar is actually speaking.
+        app.pipeline.onSpeakingChanged = { [weak self] speaking in self?.speakingChanged(speaking) }
         app.listener.endpointSilence = 0.8
         app.listener.onUtterance = { [weak self] text in self?.heard(text) }
         app.listener.startExternal()
@@ -131,7 +163,7 @@ final class MeetingAgent: ObservableObject {
             return
         }
         capture.onAudio = { [weak self] pcm in Task { @MainActor in self?.app.listener.feed(pcm) } }
-        capture.onFrame = { [weak self] img in Task { @MainActor in self?.monitorImage = img } }
+        capture.onFrame = { [weak self] img in Task { @MainActor in self?.monitorImage = img; self?.watcher.consider(img) } }
         capture.onError = { [weak self] msg in Task { @MainActor in self?.warn("Capture stopped: \(msg)") } }
         for attempt in 0..<20 {
             do {
@@ -208,19 +240,137 @@ final class MeetingAgent: ObservableObject {
 
     private func considerReply(to latest: String) async {
         let s = app.settings
-        let recent = transcript.suffix(12).map { "\(label($0.speaker)): \($0.text)" }.joined(separator: "\n")
-        var respond: Bool
-        var ack = ""
-        if s.useFastBrain, let d = await FastBrain.decide(owner: s.ownerName, policy: s.respondPolicy, recent: recent, latest: latest) {
-            respond = d.shouldRespond
-            ack = d.acknowledgement
-        } else {
-            respond = FastBrain.heuristic(owner: s.ownerName, policy: s.respondPolicy, latest: latest)
+        guard let claude else { return }
+        if !ownerNotes.isEmpty { await answer(with: claude, instruction: nil); return }
+
+        // 1. How (if at all) the remark names you.
+        let addressing = Addressing.analyze(latest, firstName: s.ownerFirstName, fullNames: s.ownerFullNames)
+        let shared = !s.colleaguesWithMyName.isEmpty || sharesFirstNameWithAttendee
+        let screenSaysMe = watcher.ownerFocused(within: 25)
+        let screenSaysOther = watcher.otherFocused(within: 25)
+        let handsOver = Addressing.handsOverTurn(latest) || latest.contains("?")
+        let followUp = Date().timeIntervalSince(lastAvatarTurn) < 40 && latest.contains("?")
+        // "Thanks, Daniel" after your update isn't a question to answer.
+        let justThanks = !latest.contains("?") && latest.lowercased().range(of: #"^\W*(ok(ay)?|great|perfect|cool|awesome|nice|good|got it|sounds good)?\W*(thanks?|thank you|cheers|appreciate it)\b"#, options: .regularExpression) != nil
+        if justThanks, addressing != .byFullName || latest.split(separator: " ").count <= 5 {
+            turnStatus = "Just a thank-you: staying quiet."
+            return
         }
-        if !ownerNotes.isEmpty { respond = true }
-        guard respond, let claude else { return }
-        if !ack.isEmpty, !holdForApproval, ack.split(separator: " ").count <= 7 { speak(ack, record: true) }
-        await answer(with: claude, instruction: nil)
+
+        // 2. Decide. Silence is the default: it only speaks when it's clearly being spoken to.
+        var respond = false
+        var standup = false
+        switch addressing {
+        case .byFullName:
+            respond = true
+            turnStatus = "Addressed by name: answering."
+        case .byFirstName:
+            if !shared {
+                respond = true
+                turnStatus = "Addressed by name: answering."
+            } else if screenSaysMe {
+                respond = true
+                standup = s.standupMode && watcher.reading.boardLike
+                turnStatus = "“\(s.ownerFirstName)” plus the shared board showing your tickets: it's your turn."
+            } else if screenSaysOther {
+                turnStatus = "Heard “\(s.ownerFirstName)”, but the screen shows the other \(s.ownerFirstName)'s tickets: staying quiet."
+            } else {
+                ambiguousRemark = latest
+                turnStatus = "Heard “\(s.ownerFirstName)” but it isn't clear it's you: waiting for you (Answer in the console)."
+                log("Someone said “\(s.ownerFirstName)” — not sure it's you, so staying quiet. Press Answer if it is.")
+            }
+        case .notNamed:
+            if s.standupMode, screenSaysMe, handsOver, Date().timeIntervalSince(lastAvatarTurn) > 30 {
+                respond = true
+                standup = true
+                turnStatus = "The board turned to your tickets and the floor was handed over: giving your update."
+            } else if followUp {
+                respond = true
+                turnStatus = "A follow-up question to what you just said: answering."
+            } else if s.respondPolicy != .addressed, !screenSaysOther,
+                      let d = s.useFastBrain ? await FastBrain.decide(owner: s.ownerName, policy: s.respondPolicy, recent: recentTranscript, latest: latest) : nil {
+                respond = d.shouldRespond
+                if respond { turnStatus = "Joining the conversation (your “speak up” setting)." }
+            }
+        }
+        guard respond else { return }
+        ambiguousRemark = nil
+        lastAvatarTurn = Date()
+        await answer(with: claude, instruction: standup ? standupInstruction : nil)
+    }
+
+    /// You confirmed that an ambiguous "Daniel" was meant for you.
+    func answerAmbiguous() {
+        guard ambiguousRemark != nil, let claude, answering == nil else { return }
+        ambiguousRemark = nil
+        lastAvatarTurn = Date()
+        turnStatus = "You confirmed it was you: answering."
+        answering = Task { @MainActor in
+            await self.answer(with: claude, instruction: self.watcher.ownerFocused(within: 60) && self.app.settings.standupMode ? self.standupInstruction : nil)
+            self.answering = nil
+        }
+    }
+
+    func dismissAmbiguous() { ambiguousRemark = nil; turnStatus = "Listening. It speaks only when someone addresses you." }
+
+    private var recentTranscript: String { transcript.suffix(12).map { "\(label($0.speaker)): \($0.text)" }.joined(separator: "\n") }
+
+    /// True if another meeting attendee has the owner's first name.
+    private var sharesFirstNameWithAttendee: Bool {
+        let first = app.settings.ownerFirstName.lowercased()
+        let mine = Set(app.settings.ownerFullNames.map { $0.lowercased() })
+        return (meeting?.attendees ?? []).filter { a in
+            let l = a.lowercased()
+            return (l.hasPrefix(first + " ") || l.hasPrefix(first + ".") || l.hasPrefix(first + "@")) && !mine.contains(where: { l.contains($0) })
+        }.count >= 1
+    }
+
+    private var standupInstruction: String {
+        let r = watcher.reading
+        let tickets = r.ownerKeys.isEmpty ? "" : " The shared board is showing your tickets: \(r.ownerKeys.joined(separator: ", "))."
+        return """
+        It's your turn in the stand-up.\(tickets) Give a short spoken update (about 20–40 seconds): what moved since last time,         what's next, and any blockers, using the tickets and what you know. Then stop and hand back ("That's it from me.").
+        """
+    }
+
+    private func screenFocusChanged(_ focus: ScreenWatcher.Focus, _ r: ScreenWatcher.Reading) {
+        guard phase == .live else { return }
+        switch focus {
+        case .owner: log("Screen: \(r.summary)")
+        case .someoneElse: log("Screen: \(r.summary)")
+        case .none: break
+        }
+    }
+
+    // MARK: microphone
+
+    private func ensureMuted(retries: Int) {
+        guard let platform else { return }
+        Task { @MainActor in
+            for _ in 0..<retries {
+                if MeetingJoiner.setMuted(true, platform: platform) {
+                    self.log("Your meeting mic is muted until the avatar speaks.")
+                    return
+                }
+                try? await Task.sleep(for: .seconds(3))
+            }
+            self.warn("Couldn't find the meeting's mute button; the virtual mic stays silent when the avatar isn't talking.")
+        }
+    }
+
+    private func speakingChanged(_ speaking: Bool) {
+        guard app.settings.muteWhenNotSpeaking, let platform, !takenOver else { return }
+        muteTask?.cancel()
+        if speaking {
+            MeetingJoiner.setMuted(false, platform: platform)
+        } else {
+            // Stay unmuted through short pauses between sentences.
+            muteTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.5))
+                guard !Task.isCancelled, !self.app.pipeline.isSpeaking else { return }
+                MeetingJoiner.setMuted(true, platform: platform)
+            }
+        }
     }
 
     private func answer(with claude: ClaudeSession, instruction: String?) async {
@@ -325,12 +475,14 @@ final class MeetingAgent: ObservableObject {
         app.avatar.setBadge(nil)
         let out = app.pipeline.primary
         passthrough.start(realMic: previousInput) { buffer in out.enqueue(buffer) }
+        if let platform { MeetingJoiner.setMuted(false, platform: platform) }
         log("You took over. The avatar is listening only.")
     }
 
     func handBack() {
         passthrough.stop()
         takenOver = false
+        if app.settings.muteWhenNotSpeaking, let platform { MeetingJoiner.setMuted(true, platform: platform) }
         if disclose { app.avatar.setBadge("AI stand-in for \(app.settings.ownerName)") }
         log("Handed back to the avatar.")
     }

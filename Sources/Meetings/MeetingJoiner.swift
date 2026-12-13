@@ -43,6 +43,70 @@ enum MeetingJoiner {
         }
     }
 
+    // MARK: microphone
+
+    enum MicState { case muted, unmuted, unknown }
+
+    /// Reads the meeting app's own mute button: it says "Unmute…" while muted and "Mute…" while live.
+    static func micState(_ platform: MeetingPlatform) -> MicState {
+        for app in NSWorkspace.shared.runningApplications where platform.bundleIDs.contains(app.bundleIdentifier ?? "") {
+            if let (_, name) = findMicButton(app.processIdentifier) { return isUnmuteLabel(name) ? .muted : .unmuted }
+        }
+        return .unknown
+    }
+
+    /// Mutes or unmutes the avatar in the meeting app by pressing its mic button (only if it's in the other state).
+    /// Returns false if the button couldn't be found.
+    @discardableResult
+    static func setMuted(_ muted: Bool, platform: MeetingPlatform) -> Bool {
+        guard hasAccessibility else { return false }
+        for app in NSWorkspace.shared.runningApplications where platform.bundleIDs.contains(app.bundleIdentifier ?? "") {
+            guard let (el, name) = findMicButton(app.processIdentifier) else { continue }
+            let currentlyMuted = isUnmuteLabel(name)
+            if currentlyMuted == muted { return true }
+            return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+        }
+        return false
+    }
+
+    private static func isUnmuteLabel(_ name: String) -> Bool {
+        let l = name.lowercased()
+        return l.hasPrefix("unmute") || l.contains("turn on microphone") || l.contains("unmute")
+    }
+
+    private static func findMicButton(_ pid: pid_t) -> (AXUIElement, String)? {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        var windows: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
+              let list = windows as? [AXUIElement] else { return nil }
+        // Teams: "Mute (⌘+Shift+M)" / "Unmute (⌘+Shift+M)"; Zoom: "Mute audio" / "Unmute audio";
+        // Meet: "Turn off microphone (⌘ + d)" / "Turn on microphone (⌘ + d)".
+        let match: (String) -> Bool = { name in
+            let l = name.lowercased().trimmingCharacters(in: .whitespaces)
+            return l.hasPrefix("mute") || l.hasPrefix("unmute") || l.hasPrefix("turn off microphone") || l.hasPrefix("turn on microphone")
+        }
+        for window in list { if let hit = findMatching(window, match: match, depth: 0) { return hit } }
+        return nil
+    }
+
+    private static func findMatching(_ el: AXUIElement, match: (String) -> Bool, depth: Int) -> (AXUIElement, String)? {
+        guard depth < 40 else { return nil }
+        let role = attr(el, kAXRoleAttribute) ?? ""
+        if role == kAXButtonRole as String || role == "AXToggleButton" || role == "AXCheckBox" {
+            for name in [attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute), attr(el, kAXHelpAttribute)].compactMap({ $0 }) where match(name) {
+                // Skip "Mute all" / "Mute participants" controls meant for organizers.
+                if name.lowercased().contains("all") || name.lowercased().contains("participant") { continue }
+                return (el, name)
+            }
+        }
+        var children: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &children) == .success,
+              let kids = children as? [AXUIElement] else { return nil }
+        for k in kids { if let hit = findMatching(k, match: match, depth: depth + 1) { return hit } }
+        return nil
+    }
+
     private static func pressButton(in pid: pid_t, titles: [String]) -> String? {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)   // exposes web content in Chromium
