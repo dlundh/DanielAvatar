@@ -8,6 +8,10 @@ struct MeetingsView: View {
     @State private var pasted = ""
     @State private var pastedTitle = ""
     @State private var newFeed = ""
+    @State private var schedLink = ""
+    @State private var schedTitle = ""
+    @State private var schedStart = Date().addingTimeInterval(15 * 60)
+    @State private var schedMinutes = 30
 
     var body: some View {
         Form {
@@ -41,12 +45,53 @@ struct MeetingsView: View {
             } header: { Text("Join") }
 
             Section {
+                HStack {
+                    TextField("Teams, Zoom or Meet link from the invite", text: $schedLink)
+                    TextField("Title (optional)", text: $schedTitle).frame(width: 180)
+                }
+                HStack {
+                    DatePicker("Starts", selection: $schedStart, in: Date().addingTimeInterval(-3600)...).labelsHidden()
+                    Picker("Length", selection: $schedMinutes) {
+                        ForEach([15, 30, 45, 60, 90], id: \.self) { Text("\($0) min").tag($0) }
+                    }.frame(width: 140)
+                    Spacer()
+                    Button("Schedule the avatar") {
+                        app.settings.scheduledLinks.append(ScheduledLink(title: schedTitle, link: schedLink, start: schedStart, minutes: schedMinutes))
+                        schedLink = ""; schedTitle = ""
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(MeetingLink.find(in: [schedLink]) == nil)
+                }
+                Text("For an invite in a calendar this Mac doesn't have: in Teams, open the meeting, choose Copy link (or copy “Join the meeting now” from the invite), paste it here with the time. The avatar joins on time.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } header: { Text("Schedule by link") }
+
+            Section {
+                if calendar.access == "Allowed", !calendar.hasMicrosoftAccount {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("No Microsoft (Teams/Outlook) calendar on this Mac yet").font(.callout.weight(.semibold))
+                            Text("Teams meetings show up here once the account that receives the invites is added in System Settings › Internet Accounts › Microsoft Exchange (work or personal Outlook/Teams accounts both work), with Calendars turned on. Or schedule by link above.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Open Internet Accounts…") {
+                                NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension")!)
+                            }
+                        }
+                    }
+                }
                 if calendar.meetings.isEmpty {
                     Text(calendar.access == "Allowed" ? "No meetings in the next 7 days." : "Allow calendar access in Setup, or add an ICS feed below.")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(calendar.meetings) { m in
-                    MeetingRow(meeting: m, openConsole: openConsole)
+                    HStack {
+                        MeetingRow(meeting: m, openConsole: openConsole)
+                        if m.source == "Link", let id = UUID(uuidString: String(m.id.dropFirst(5))) {
+                            Button(role: .destructive) { app.settings.scheduledLinks.removeAll { $0.id == id } } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless).help("Remove this scheduled meeting")
+                        }
+                    }
                 }
             } header: {
                 HStack {
@@ -58,6 +103,9 @@ struct MeetingsView: View {
             }
 
             Section {
+                if !calendar.accounts.isEmpty {
+                    LabeledContent("Reading", value: calendar.accounts.joined(separator: " · ")).font(.callout)
+                }
                 Text("Every account added in System Settings › Internet Accounts (Microsoft 365/Exchange, Google, iCloud) shows up automatically. You can also paste a private calendar feed (Outlook “Publish calendar” ICS link, or Google “Secret address in iCal format”).")
                     .font(.callout).foregroundStyle(.secondary)
                 ForEach(app.settings.icsFeeds, id: \.self) { feed in

@@ -22,6 +22,11 @@ final class CalendarService: ObservableObject {
     @Published private(set) var meetings: [UpcomingMeeting] = []
     @Published private(set) var access: String = "Not requested"
     @Published var lastError: String?
+    /// The calendar accounts macOS shares with the app, e.g. ["iCloud", "Exchange — you@company.com"].
+    @Published private(set) var accounts: [String] = []
+    var hasMicrosoftAccount: Bool { accounts.contains { $0.hasPrefix("Exchange") || $0.localizedCaseInsensitiveContains("outlook") || $0.localizedCaseInsensitiveContains("microsoft") } }
+    /// Meetings added by link in the app.
+    var scheduledLinks: () -> [ScheduledLink] = { [] }
 
     private let store = EKEventStore()
     private var refreshTimer: Timer?
@@ -48,6 +53,22 @@ final class CalendarService: ObservableObject {
         let horizon = now.addingTimeInterval(7 * 24 * 3600)
         if EKEventStore.authorizationStatus(for: .event) == .fullAccess {
             access = "Allowed"
+            let found = Set(store.calendars(for: .event).map { c -> String in
+                let kind: String
+                switch c.source.sourceType {
+                case .exchange: kind = "Exchange"
+                case .calDAV: kind = c.source.title.localizedCaseInsensitiveContains("icloud") ? "iCloud" : "CalDAV"
+                case .local: kind = "On My Mac"
+                case .subscribed: kind = "Subscribed"
+                case .birthdays: kind = ""
+                default: kind = "Other"
+                }
+                return kind.isEmpty ? "" : (kind == c.source.title || kind == "iCloud" ? kind : "\(kind) — \(c.source.title)")
+            }).filter { !$0.isEmpty }.sorted()
+            if found != Set(accounts).sorted() {
+                accounts = found
+                Diagnostics.log("Calendar accounts: \(found.joined(separator: ", "))")
+            }
             let predicate = store.predicateForEvents(withStart: now.addingTimeInterval(-3600), end: horizon, calendars: nil)
             for e in store.events(matching: predicate) where !e.isAllDay && e.endDate > now {
                 let link = MeetingLink.find(in: [e.url?.absoluteString, e.location, e.notes])
@@ -60,6 +81,16 @@ final class CalendarService: ObservableObject {
         }
         for feed in icsFeeds {
             all += await ICSFeed.fetch(feed, from: now.addingTimeInterval(-3600), to: horizon)
+        }
+        for s in scheduledLinks() {
+            let end = s.start.addingTimeInterval(Double(s.minutes) * 60)
+            guard end > now else { continue }
+            // Skip it if the same meeting also arrived through a calendar.
+            let link = MeetingLink.find(in: [s.link])
+            if all.contains(where: { $0.link?.url == link?.url && abs($0.start.timeIntervalSince(s.start)) < 600 }) { continue }
+            all.append(UpcomingMeeting(id: "link|\(s.id.uuidString)", title: s.title.isEmpty ? "\(link?.platform.label ?? "Online") meeting" : s.title,
+                                       start: s.start, end: end, calendar: "Added by link", attendees: [], notes: "",
+                                       link: link, source: "Link"))
         }
         meetings = all.filter { $0.end > now }.sorted { $0.start < $1.start }
     }

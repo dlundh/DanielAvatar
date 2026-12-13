@@ -47,6 +47,8 @@ struct AppSettings: Codable, Equatable {
     var monitorLocally = true
     var joinLeadSeconds = 45
     var icsFeeds: [String] = []
+    /// Meetings added by their join link and time (when the meeting's calendar isn't on this Mac).
+    var scheduledLinks: [ScheduledLink] = []
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {
         case addressed, smart, questions, conversational
         var id: String { rawValue }
@@ -141,4 +143,13 @@ struct VoiceProfile: Codable, Equatable {
     /// Maps the owner's natural pace to AVSpeechUtterance's rate scale (0.5 ≈ 160–170 wpm).
     var suggestedSystemRate: Double { min(0.62, max(0.38, 0.5 * wordsPerMinute / 165)) }
     var suggestedCloneSpeed: Double { min(1.4, max(0.9, wordsPerMinute / 150)) }
+}
+
+/// A meeting the owner scheduled by pasting its link (e.g. a Teams invite on an account macOS Calendar doesn't have).
+struct ScheduledLink: Codable, Equatable, Identifiable, Hashable {
+    var id = UUID()
+    var title: String
+    var link: String
+    var start: Date
+    var minutes: Int = 30
 }

@@ -116,7 +116,8 @@ final class AppModel: ObservableObject {
     func onLaunch() async {
         await checkClaude()
         if CGPreflightScreenCaptureAccess() { await MeetingCapture.verifyPermission() }
-        if EKEventStore.authorizationStatus(for: .event) == .fullAccess { await calendar.refresh(icsFeeds: settings.icsFeeds) }
+        calendar.scheduledLinks = { [unowned self] in self.settings.scheduledLinks }
+        await calendar.refresh(icsFeeds: settings.icsFeeds)
         calendar.startAutoRefresh { [unowned self] in self.settings.icsFeeds }
         await knowledge.refreshMCP()
         if engine.isInstalled {
@@ -380,7 +381,7 @@ final class AppModel: ObservableObject {
         if old.renderer != settings.renderer {
             if settings.renderer == .neural { Task { await prepareNeural() } } else { stopNeural() }
         }
-        if old.icsFeeds != settings.icsFeeds { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
+        if old.icsFeeds != settings.icsFeeds || old.scheduledLinks != settings.scheduledLinks { Task { await calendar.refresh(icsFeeds: settings.icsFeeds) } }
     }
 
     // MARK: Voice Lab
@@ -416,7 +417,8 @@ final class AppModel: ObservableObject {
     }
 
     func isAutoJoin(_ m: UpcomingMeeting) -> Bool {
-        autoJoin.contains(m.id) || (settings.autoJoinByDefault && m.link != nil) || hasAutoJoinKeyword(m)
+        // Meetings you added by link are there for the avatar to join.
+        m.source == "Link" || autoJoin.contains(m.id) || (settings.autoJoinByDefault && m.link != nil) || hasAutoJoinKeyword(m)
     }
 
     /// An invite that mentions the keyword (e.g. "avatar" in the title or description) is joined automatically.
