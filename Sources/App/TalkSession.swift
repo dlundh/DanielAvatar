@@ -178,7 +178,14 @@ final class TalkSession: ObservableObject {
         current = Task { @MainActor in
             do {
                 let session = try self.ensureSession()
-                let context = await self.app.knowledge.context(for: text)
+                // Knowledge hints help, but never at the cost of a slow start: wait at most 0.7 s for them
+                // (Claude can still look things up itself), and don't search at all for small talk.
+                let context: String
+                if MeetingAgent.isSmallTalk(text) {
+                    context = ""
+                } else {
+                    context = await self.app.knowledge.context(for: text, within: 0.7)
+                }
                 var prompt = context.isEmpty ? text : "\(text)\n\n<knowledge_hints>\n\(context)\n</knowledge_hints>"
                 if let id = UserDefaults.standard.string(forKey: "atlassianCloudId"),
                    text.range(of: #"\b(jira|ticket|tickets|sprint|story|stories|issue|issues|epic|confluence|backlog|board)\b"#,

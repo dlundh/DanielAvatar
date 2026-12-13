@@ -656,7 +656,7 @@ final class MeetingAgent: ObservableObject {
         } else if let req = shareRequest {
             prompt += "\n\n(You asked \(app.settings.ownerFirstName) whether you may show the work on “\(req.title)”; no answer yet.)"
         }
-        let hints = await app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "))
+        let hints = await app.knowledge.context(for: transcript.suffix(3).map(\.text).joined(separator: " "), within: 0.7)
         if !hints.isEmpty { prompt += "\n\n<knowledge_hints>\n\(hints)\n</knowledge_hints>" }
 
         thinking = "Thinking…"

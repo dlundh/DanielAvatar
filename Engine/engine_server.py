@@ -90,9 +90,45 @@ def voice_say(body):
         _mlx_trim()
 
 
+# Steadier delivery: a little less randomness than the model's default (0.8) means fewer sudden pitch jumps
+# copied from a lively moment in the reference clip. Costs nothing in speed.
+VOICE_TEMPERATURE = float(os.environ.get("DA_VOICE_TEMPERATURE", "0.65"))
+VOICE_TOP_P = float(os.environ.get("DA_VOICE_TOP_P", "0.9"))
+# The first streamed chunk is made small so the voice starts sooner; later chunks are bigger so speech never gaps.
+FIRST_CHUNK_TOKENS = int(os.environ.get("DA_FIRST_CHUNK_TOKENS", "18"))   # 12 started 0.1 s sooner but left a 0.17 s gap
+
+
+def _fast_first_chunk(model):
+    t3 = getattr(model, "t3", None)
+    if t3 is None or getattr(t3, "_da_fast_first", False) or not hasattr(t3, "inference_turbo_stream"):
+        return
+    import mlx.core as mx
+    orig = t3.inference_turbo_stream
+
+    def regrouped(*a, chunk_size=25, **k):
+        buf, n, first = [], 0, True
+        for tokens, is_final in orig(*a, chunk_size=min(FIRST_CHUNK_TOKENS, chunk_size), **k):
+            if first:
+                first = False
+                yield tokens, is_final
+                continue
+            buf.append(tokens)
+            n += tokens.shape[1]
+            if is_final or n >= chunk_size:
+                yield (buf[0] if len(buf) == 1 else mx.concatenate(buf, axis=1)), is_final
+                buf, n = [], 0
+
+    t3.inference_turbo_stream = regrouped
+    t3._da_fast_first = True
+
+
 def _voice_model(body, kwargs):
     model_id = body.get("model") or "mlx-community/chatterbox-turbo-8bit"
     model = load_voice(model_id)
+    if "chatterbox" in model_id:
+        kwargs.setdefault("temperature", float(body.get("temperature") or VOICE_TEMPERATURE))
+        kwargs.setdefault("top_p", float(body.get("top_p") or VOICE_TOP_P))
+        _fast_first_chunk(model)
     ref = body.get("ref_audio")
     if ref and hasattr(model, "prepare_conditionals"):
         # Analyze the voice sample once and reuse it for every sentence (saves ~1.3 s per sentence).

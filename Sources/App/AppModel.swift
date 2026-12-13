@@ -102,6 +102,17 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Switches the voice clone to another reference clip (chosen in Avatar & Voice).
+    func useReference(_ file: URL, text: String) async {
+        guard var p = settings.voiceProfile else { return }
+        p.referenceFile = file.path
+        p.referenceText = text
+        applyVoiceProfile(p)
+        if settings.voiceEngine == .cloned {
+            await engine.warmVoice(model: settings.cloneModel, reference: p.referenceFile, referenceText: p.referenceText)
+        }
+    }
+
     /// Re-clones the voice from a training session's speech.
     func useForVoice(_ s: TrainingStudio.Session) async {
         guard s.hasVoice, let p = await voiceLab.analyze(s.voiceFile) else { return }

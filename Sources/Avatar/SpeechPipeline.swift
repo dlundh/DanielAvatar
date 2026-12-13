@@ -157,7 +157,9 @@ final class SpeechPipeline: ObservableObject {
             // Nothing playing or queued (apart from an opener clip): this starts a reply, so make its first piece short.
             let starting = pending.allSatisfy { if case .prepared = $0 { return true }; return false } && !isStreaming
                 && Date().timeIntervalSince1970 > lastLiveEnd - 1.5
-            let pieces = starting ? SentenceSplitter.openingPhrases(text) : SentenceSplitter.phrases(text)
+            // The voice streams, so a long sentence starts as fast as a short one: keep sentences whole (splitting
+            // them reset the melody mid-sentence). Only a reply's very first line is split, so it can start on a phrase.
+            let pieces = starting ? SentenceSplitter.openingPhrases(text) : [text]
             for (i, phrase) in pieces.enumerated() {
                 queued.append(phrase)
                 pending.append(.stream(phrase, s, i == 0 ? actions : []))
@@ -208,7 +210,20 @@ final class SpeechPipeline: ObservableObject {
                     if Date().timeIntervalSince1970 < liveEnd { try? await Task.sleep(for: .milliseconds(40)); continue }
                     break
                 }
-                let next = self.pending.removeFirst()
+                var next = self.pending.removeFirst()
+                // Sentences already waiting are voiced together: one continuous delivery instead of a reset at every
+                // full stop, and no extra start-up per sentence. Never waits for text that hasn't arrived.
+                if case .stream(var text, let s, var actions) = next {
+                    var merged = 0
+                    while case .stream(let t2, _, let a2)? = self.pending.first, text.count + t2.count < 260 {
+                        self.pending.removeFirst()
+                        text += " " + t2
+                        actions += a2
+                        merged += 1
+                    }
+                    if merged > 0, self.queued.count > merged { self.queued.removeSubrange(1...merged) }
+                    next = .stream(text, s, actions)
+                }
                 if case .stream(let text, let s, let actions) = next {
                     let end = await self.playStream(text, settings: s, gen: gen, after: liveEnd, actions: actions)
                     guard gen == self.generation else { return }
@@ -267,7 +282,7 @@ final class SpeechPipeline: ObservableObject {
         var first2 = true
         TurnClock.mark("voice stream: start \(text.prefix(30))")
         do {
-            for try await raw in engine.streamVoice(text, model: s.cloneModel, reference: profile.referenceFile,
+            for try await raw in engine.streamVoice(SpokenText.forVoice(text), model: s.cloneModel, reference: profile.referenceFile,
                                                     referenceText: profile.referenceText, speed: s.cloneSpeed, live: false) {
                 guard gen == generation else { return end }
                 guard let buf = PCM.read(raw.wav) else { continue }

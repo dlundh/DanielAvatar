@@ -183,7 +183,10 @@ final class LocalEngine: ObservableObject {
                     req.timeoutInterval = 120
                     req.httpBody = try JSONSerialization.data(withJSONObject: [
                         "text": text, "model": model, "ref_audio": reference, "ref_text": referenceText,
-                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25, "speed": speed, "stream": false,
+                        "live": live, "out_dir": Paths.renders.path, "chunk_size": 25, "speed": speed,
+                        // Streamed: the first audio arrives in ~0.5 s however long the sentence is (whole-sentence
+                        // generation took 0.8–2.4 s before anything could play).
+                        "stream": true,
                     ])
                     let (bytes, _) = try await URLSession.shared.bytes(for: req)
                     for try await line in bytes.lines {

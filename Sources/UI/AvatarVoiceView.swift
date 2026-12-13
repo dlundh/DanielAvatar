@@ -55,7 +55,41 @@ struct AvatarVoiceView: View {
                     HStack {
                         Button("Play reference clip") { if let b = PCM.read(URL(fileURLWithPath: p.referenceFile)) { app.useSpeakers(); Task { await app.pipeline.primary.play(b) } } }
                         Button("Re-analyze") { Task { if let np = await lab.analyze(URL(fileURLWithPath: p.sampleFile)) { app.applyVoiceProfile(np) } } }
+                        Button("Find the steadiest clip in all my recordings") {
+                            Task {
+                                var files = [URL(fileURLWithPath: p.sampleFile)]
+                                files += app.training.sessions.filter(\.hasVoice).map(\.voiceFile)
+                                _ = await lab.searchAll(files)
+                            }
+                        }
+                        .disabled(lab.analyzing)
+                        .help("Your voice is cloned from one 8–15 second clip, and its delivery is copied everywhere. A calm, even clip keeps a raised or excited moment from turning up in the wrong place.")
                     }
+                    if !lab.candidates.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("Steady clips to choose from").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                            ForEach(lab.candidates) { c in
+                                HStack(spacing: 8) {
+                                    Text(c.steadiness)
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6).padding(.vertical, 2)
+                                        .background((c.steadiness == "lively" ? Color.orange : Color.green).opacity(0.18), in: Capsule())
+                                    Text("“\(c.text.prefix(80))…”").font(.caption).lineLimit(1)
+                                    Spacer()
+                                    Button { if let b = PCM.read(c.file) { app.useSpeakers(); Task { await app.pipeline.primary.play(b) } } } label: { Image(systemName: "play.fill") }
+                                        .buttonStyle(.borderless).help("Listen")
+                                    if c.file.path == p.referenceFile {
+                                        Label("In use", systemImage: "checkmark.circle.fill").font(.caption).foregroundStyle(.green)
+                                    } else {
+                                        Button("Use") { Task { await app.useReference(c.file, text: c.text) } }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    if !lab.status.isEmpty, lab.analyzing { Text(lab.status).font(.caption).foregroundStyle(.secondary) }
                 } else {
                     Text("Record about a minute of your natural voice (or import a recording). DanielAvatar measures your pitch, pace and pauses, picks the cleanest 10–15 seconds, and uses it to clone your voice on this Mac.")
                         .foregroundStyle(.secondary)

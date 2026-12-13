@@ -145,6 +145,17 @@ final class KnowledgeManager: ObservableObject {
         KnowledgeStore.contextBlock(await store.search(query, sources: sources))
     }
 
+    /// Same, but gives up after `seconds` (returns "") so a slow search never delays a reply.
+    func context(for query: String, within seconds: Double) async -> String {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask { await self.context(for: query) }
+            group.addTask { try? await Task.sleep(for: .seconds(seconds)); return nil }
+            let first = await group.next() ?? nil
+            group.cancelAll()
+            return first ?? ""
+        }
+    }
+
     /// Folders Claude may read directly (enabled sources; documents contribute their folder).
     var readableDirectories: [String] {
         Array(Set(sources.filter(\.enabled).map { $0.kind == .document ? URL(fileURLWithPath: $0.localPath).deletingLastPathComponent().path : $0.localPath }))
