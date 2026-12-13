@@ -122,11 +122,16 @@ final class AudioOut {
     func setDevice(_ id: AudioDeviceID?) {
         guard !shared, id != deviceID else { return }
         let wasRunning = engine.isRunning
+        player.stop()
         engine.stop()
         deviceID = id
         if var dev = id ?? Optional(AudioDevices.defaultOutput), let unit = engine.outputNode.audioUnit {
-            AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
-                                 &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+            let st = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
+                                          &dev, UInt32(MemoryLayout<AudioDeviceID>.size))
+            var now = AudioDeviceID(0); var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            AudioUnitGetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &now, &size)
+            let name = AudioDevices.all().first { $0.id == now }?.name ?? "?"
+            Diagnostics.log("Audio out → device \(dev): status \(st), now playing to \(name)")
         }
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         if wasRunning { try? start() }
@@ -136,6 +141,9 @@ final class AudioOut {
         if !engine.isRunning {
             engine.prepare()
             try engine.start()
+            // Stopping the engine (e.g. to switch to the virtual microphone) halts the player too, but it can
+            // still report isPlaying — so buffers queue up and are never heard. Always restart it with the engine.
+            player.play()
         }
     }
 

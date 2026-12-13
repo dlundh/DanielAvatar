@@ -146,7 +146,9 @@ extension ScreenWatcher {
         "gallery", "together", "speaker", "focus", "captions", "transcript", "notes", "whiteboard", "breakout", "end", "call",
         "zoom", "google", "meet", "present", "presenting", "is", "you", "your", "the", "and", "of", "to", "in", "for", "with",
         "waiting", "lobby", "admit", "start", "stop", "video", "audio", "screen", "new", "today", "tomorrow", "story", "points",
-        "progress", "done", "review", "backlog", "sprint", "board", "epic", "filters", "quick", "ready", "qa", "status", "assignee"]
+        "progress", "done", "review", "backlog", "sprint", "board", "epic", "filters", "quick", "ready", "qa", "status", "assignee",
+        "macbook", "pro", "air", "speakers", "speaker", "microphone", "blackhole", "iphone", "ipad", "airpods", "headphones", "headset",
+        "external", "built-in", "display", "noise", "suppression", "default", "system", "virtual", "danielavatar", "camera", "facetime", "hd"]
 
     /// Participant tiles carry a name label ("Daniel Lundh", "Alex Kim (Guest)"). Count them to tell a one-on-one
     /// from a group call. Readings while a busy screen is shared are skipped (too much other text).
