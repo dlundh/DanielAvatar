@@ -32,6 +32,16 @@ struct MeetingsView: View {
                     Text("Start or join a meeting in Teams yourself, then press this: the avatar joins in with its face and voice.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                HStack {
+                    Toggle("Answer Teams calls from", isOn: $app.settings.answerCalls)
+                    TextField("names or emails, comma-separated", text: $app.settings.answerCallsFrom,
+                              prompt: Text(app.settings.ownerName)).frame(width: 260)
+                }
+                .help("Call the avatar's Teams account from your phone and the Mac picks up with video; with DanielAvatar Camera as Teams' camera, the avatar takes the call. Anyone not listed is left ringing.")
+                if app.settings.answerCalls {
+                    Text("Reach your avatar from anywhere: video-call its Teams account. Keep this Mac awake and plugged in, with Teams and DanielAvatar open, and set Teams' default camera to DanielAvatar Camera and microphone to \(app.settings.virtualMicName). Blank list = your name only.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Toggle("My voice follows the camera", isOn: $app.settings.voiceFollowsCamera)
                     .help("Set the meeting app's microphone to \(app.settings.virtualMicName) once. While you're on your own camera, your real voice goes through it; when you pick DanielAvatar Camera, the avatar's voice does. DanielAvatar must be running for your voice to be heard.")
                 if app.settings.voiceFollowsCamera {

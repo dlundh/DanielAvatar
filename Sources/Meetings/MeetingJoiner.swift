@@ -37,6 +37,65 @@ enum MeetingJoiner {
     }
 
     /// Clicks a "Leave" / "Hang up" control if present.
+    /// An incoming call in the meeting app: its Accept button (video preferred) and every text on that window
+    /// (to see who's calling). Nil when nothing is ringing.
+    struct IncomingCall { let accept: AXUIElement; let label: String; let texts: [String] }
+
+    static func incomingCall(_ platform: MeetingPlatform) -> IncomingCall? {
+        guard smallWindowShowing(platform) else { return nil }
+        for running in NSWorkspace.shared.runningApplications where (running.bundleIdentifier ?? "").hasPrefix(platform.bundleIDs.first ?? "-") {
+            let app = AXUIElementCreateApplication(running.processIdentifier)
+            exposeWebContent(app)
+            var windows: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &windows) == .success,
+                  let list = windows as? [AXUIElement] else { continue }
+            for window in list {
+                // A ringing call is a small notification window; skip the big main/meeting windows (cheap).
+                var sizeRef: CFTypeRef?
+                var size = CGSize.zero
+                if AXUIElementCopyAttributeValue(window, kAXSizeAttribute as CFString, &sizeRef) == .success, let v = sizeRef,
+                   CFGetTypeID(v) == AXValueGetTypeID() { AXValueGetValue(v as! AXValue, .cgSize, &size) }
+                guard size.width > 0, size.width < 800, size.height < 520 else { continue }
+                var texts: [String] = []
+                var accepts: [(AXUIElement, String)] = []
+                func walk(_ el: AXUIElement, _ depth: Int) {
+                    guard depth < 30, texts.count < 120 else { return }
+                    let role = attr(el, kAXRoleAttribute) ?? ""
+                    let label = [attr(el, kAXTitleAttribute), attr(el, kAXDescriptionAttribute), attr(el, kAXValueAttribute)]
+                        .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " ")
+                    if !label.isEmpty { texts.append(label) }
+                    if role.contains("Button"), label.lowercased().hasPrefix("accept") || label.lowercased().contains("answer") {
+                        accepts.append((el, label))
+                    }
+                    var children: CFTypeRef?
+                    guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &children) == .success,
+                          let kids = children as? [AXUIElement] else { return }
+                    for k in kids { walk(k, depth + 1) }
+                }
+                walk(window, 0)
+                if let best = accepts.first(where: { $0.1.lowercased().contains("video") }) ?? accepts.first {
+                    return IncomingCall(accept: best.0, label: best.1, texts: texts)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Is any small window of the app on screen (a notification / incoming-call toast)?
+    private static func smallWindowShowing(_ platform: MeetingPlatform) -> Bool {
+        let prefix = platform.bundleIDs.first ?? "-"
+        let pids = Set(NSWorkspace.shared.runningApplications.filter { ($0.bundleIdentifier ?? "").hasPrefix(prefix) }.map(\.processIdentifier))
+        guard !pids.isEmpty, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        return list.contains { w in
+            guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, pids.contains(pid),
+                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else { return false }
+            let width = b["Width"] ?? 0, height = b["Height"] ?? 0
+            return width > 200 && width < 800 && height > 60 && height < 520
+        }
+    }
+
+    static func press(_ el: AXUIElement) -> Bool { AXUIElementPerformAction(el, kAXPressAction as CFString) == .success }
+
     static func leave(_ platform: MeetingPlatform) {
         for app in NSWorkspace.shared.runningApplications where platform.bundleIDs.contains(app.bundleIdentifier ?? "") {
             _ = pressButton(in: app.processIdentifier, titles: ["Leave", "Leave meeting", "Hang up", "Leave call", "End"])

@@ -60,6 +60,9 @@ struct AppSettings: Codable, Equatable {
     /// With the meeting app's microphone set to the virtual mic: your real voice goes through it while you're on your
     /// own camera, the avatar's voice while DanielAvatar Camera is chosen. One switch: the camera.
     var voiceFollowsCamera = true
+    /// Teams calls from these people (names or emails, comma-separated) are answered with the avatar.
+    var answerCalls = false
+    var answerCallsFrom = ""
     /// The Teams account the avatar uses on this Mac (as shown in Teams' window titles). Blank = any meeting window.
     var avatarTeamsAccount = ""
     enum RespondPolicy: String, Codable, CaseIterable, Identifiable {

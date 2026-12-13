@@ -521,7 +521,35 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Reach the avatar from anywhere: a Teams call from you is answered with video, and since Teams uses
+    /// DanielAvatar Camera, the avatar steps in. Calls from anyone not on the list are left ringing.
+    private var lastCallSeen = Date.distantPast
+    private var lastAnswered = Date.distantPast
+
+    private func checkIncomingCall() {
+        guard settings.answerCalls, !meetingAgent.isActive, Date().timeIntervalSince(lastAnswered) > 20,
+              MeetingJoiner.hasAccessibility, let call = MeetingJoiner.incomingCall(.teams) else { return }
+        let allowed = (settings.answerCallsFrom.isEmpty ? settings.ownerName : settings.answerCallsFrom)
+            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { $0.count >= 3 }
+        let shown = call.texts.joined(separator: " · ")
+        guard allowed.contains(where: { shown.lowercased().contains($0) }) else {
+            if Date().timeIntervalSince(lastCallSeen) > 30 {
+                lastCallSeen = Date()
+                Diagnostics.log("[meeting] Incoming call not on the answer list — left ringing (\(shown.prefix(120)))")
+            }
+            return
+        }
+        lastAnswered = Date()
+        if MeetingJoiner.press(call.accept) {
+            Diagnostics.log("[meeting] Answered a call from you (“\(call.label)”): the avatar will step in")
+            startedByCamera = true   // it ends with the call, like a meeting you chose the camera in
+        } else {
+            Diagnostics.log("[meeting] Couldn't press “\(call.label)” to answer the call")
+        }
+    }
+
     private func checkAvatarCamera() {
+        checkIncomingCall()
         updateMicBridge(viewers: VirtualCameraFeeder.viewers)
         guard settings.autoTakeOverMeetings, let viewers = VirtualCameraFeeder.viewers else { return }
         if viewers != lastViewers { lastViewers = viewers; cameraViewersSince = Date() }
