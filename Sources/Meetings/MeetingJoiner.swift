@@ -64,7 +64,16 @@ enum MeetingJoiner {
             guard let (el, name) = findMicButton(app.processIdentifier) else { continue }
             let currentlyMuted = isUnmuteLabel(name)
             if currentlyMuted == muted { return true }
-            return AXUIElementPerformAction(el, kAXPressAction as CFString) == .success
+            guard AXUIElementPerformAction(el, kAXPressAction as CFString) == .success else {
+                Diagnostics.log("[meeting] Mic button “\(name)” didn't respond to a press")
+                return false
+            }
+            // Check it actually changed (the label flips between "Mute…" and "Unmute…").
+            usleep(300_000)
+            let after = findMicButton(app.processIdentifier)?.1 ?? ""
+            let ok = isUnmuteLabel(after) == muted
+            Diagnostics.log("[meeting] \(muted ? "Mute" : "Unmute"): pressed “\(name)”, now “\(after)”\(ok ? "" : " — didn't change")")
+            return ok
         }
         return false
     }

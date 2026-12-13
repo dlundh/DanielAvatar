@@ -24,6 +24,7 @@ final class ScreenWatcher: ObservableObject {
         var people: [String] = []          // name labels on the participant tiles (may include your own)
         var others: Int?                   // how many other people seem to be in the call (nil = can't tell)
         var otherNamesake: String?         // someone else on the call with your first name
+        var waiting = false                // still in the lobby / pre-join screen, or alone in the call
     }
 
     @Published private(set) var reading = Reading()
@@ -41,6 +42,10 @@ final class ScreenWatcher: ObservableObject {
     /// Smoothed: changes only after two readings agree, so a flicker doesn't flip the reply rules.
     @Published private(set) var othersInCall: Int?
     @Published private(set) var namesakeInCall: String?
+    /// In the lobby or on the pre-join screen: nobody can hear the avatar yet.
+    @Published private(set) var inLobby = false
+    /// When the current people count was first seen (greet only once it has held a few seconds).
+    private(set) var othersSince = Date.distantFuture
     private var pendingOthers: Int??
 
     private var busy = false
@@ -124,7 +129,8 @@ final class ScreenWatcher: ObservableObject {
                 (r.keys.isEmpty ? "No board or tickets on screen." : "Some tickets are visible.")
         }
         countPeople(lines, into: &r)
-        if pendingOthers == .some(r.others) { if othersInCall != r.others { othersInCall = r.others; Diagnostics.log("[meeting] People in the call besides the avatar: \(r.others.map(String.init) ?? "unknown") (\(r.people.joined(separator: ", ")))") } }
+        if inLobby != r.waiting { inLobby = r.waiting; Diagnostics.log("[meeting] \(r.waiting ? "Waiting to be let in (lobby or pre-join screen)" : "In the meeting") ") }
+        if pendingOthers == .some(r.others) { if othersInCall != r.others { othersSince = Date(); othersInCall = r.others; Diagnostics.log("[meeting] People in the call besides the avatar: \(r.others.map(String.init) ?? "unknown") (\(r.people.joined(separator: ", ")))") } }
         pendingOthers = .some(r.others)
         if let n = r.otherNamesake { namesakeInCall = n }
         let changed = r.focus != reading.focus
@@ -145,6 +151,14 @@ extension ScreenWatcher {
     /// Participant tiles carry a name label ("Daniel Lundh", "Alex Kim (Guest)"). Count them to tell a one-on-one
     /// from a group call. Readings while a busy screen is shared are skipped (too much other text).
     fileprivate func countPeople(_ lines: [String], into r: inout Reading) {
+        // Lobby, pre-join screen or an empty call: there's nobody to talk to yet.
+        let lower = lines.joined(separator: " ").lowercased()
+        let lobby = ["let you in soon", "should let you in", "waiting for someone to let you in", "you're in the lobby", "in the lobby",
+                     "asking to be let in", "will let you in", "waiting for the host", "please wait, the meeting host", "ready to join?",
+                     "choose your video and audio options", "join now"]
+        let alone = ["waiting for others to join", "you're the only one here", "no one else is here", "you are the only one"]
+        if lobby.contains(where: lower.contains) { r.waiting = true; r.others = 0; return }
+        if alone.contains(where: lower.contains) { r.waiting = false; r.others = 0; return }
         // An explicit count, when the app shows one ("3 participants", "People (3)", "In this meeting (3)").
         let joined = lines.joined(separator: "\n")
         for pattern in [#"(?i)\b(\d{1,3})\s+participants?\b"#, #"(?i)\bpeople\s*\(?(\d{1,3})\)?"#, #"(?i)in this meeting\s*\((\d{1,3})\)"#] {

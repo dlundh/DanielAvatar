@@ -38,7 +38,7 @@ final class MeetingAgent: ObservableObject {
     /// Just you (the avatar) and one other person: it replies without waiting for your name.
     var isOneOnOne: Bool {
         if let o = oneOnOneOverride { return o }
-        return app.settings.replyFreelyOneOnOne && watcher.othersInCall == 1
+        return app.settings.replyFreelyOneOnOne && !watcher.inLobby && watcher.othersInCall == 1
     }
     /// Why the avatar is (or isn't) speaking up right now, in plain words.
     @Published private(set) var turnStatus = "Listening. It speaks only when someone addresses you."
@@ -211,9 +211,12 @@ final class MeetingAgent: ObservableObject {
     private func greetWhenSomeoneIsThere() {
         Task { @MainActor in
             let joined = Date()
-            while self.phase == .live, Date().timeIntervalSince(joined) < 90 {
+            while self.phase == .live, Date().timeIntervalSince(joined) < 600 {
                 try? await Task.sleep(for: .seconds(1))
-                let someone = (self.watcher.othersInCall ?? 0) >= 1
+                // Someone is really there: in the meeting (not the lobby) and either heard, or on screen for 5 s.
+                let heardSomeone = self.transcript.contains { $0.speaker == .participants }
+                let seenSomeone = (self.watcher.othersInCall ?? 0) >= 1 && Date().timeIntervalSince(self.watcher.othersSince) > 5
+                let someone = !self.watcher.inLobby && (heardSomeone || seenSomeone)
                 let quiet = Date().timeIntervalSince(self.lastHeardAt) > 1.5
                 guard someone, quiet, Date().timeIntervalSince(joined) > 3, !self.takenOver, !self.paused,
                       !self.app.pipeline.isSpeaking, self.answering == nil else { continue }
