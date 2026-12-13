@@ -568,7 +568,60 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Teams' own notifications are drawn where Accessibility can't see them, so they're read from the screen.
+    private var readingToasts = false
+    private var lastToastRead = Date.distantPast
+    private var lastToastLog = ""
+
+    private func checkToasts() {
+        guard settings.answerCalls, !meetingAgent.isActive, !readingToasts, Date().timeIntervalSince(lastToastRead) >= 1.5,
+              Date().timeIntervalSince(lastAnswered) > 20,
+              NSWorkspace.shared.runningApplications.contains(where: { $0.bundleIdentifier == "com.microsoft.teams2" }) else { return }
+        readingToasts = true
+        lastToastRead = Date()
+        Task { @MainActor in
+            defer { self.readingToasts = false }
+            let words = await TeamsToasts.read()
+            guard !words.isEmpty else { return }
+            let text = words.map(\.text).joined(separator: " · ")
+            let lower = text.lowercased()
+            if text != self.lastToastLog {
+                self.lastToastLog = text
+                Diagnostics.log("[meeting] Teams notification: \(text.prefix(240))")
+            }
+            let isCall = ["calling", "incoming", "video call", "audio call", "call from", "is calling"].contains(where: lower.contains)
+            let isMeeting = lower.contains("join") && (lower.contains("meeting") || lower.contains("started"))
+            guard isCall || isMeeting else { return }
+            let allowed = (self.settings.answerCallsFrom.isEmpty ? self.settings.ownerName : self.settings.answerCallsFrom)
+                .split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { $0.count >= 3 }
+            guard allowed.contains(where: lower.contains) else {
+                Diagnostics.log("[meeting] A call or meeting from someone not on the answer list — left alone")
+                self.lastAnswered = Date()
+                return
+            }
+            self.lastAnswered = Date()
+            self.startedByCamera = true
+            if isCall {
+                if let accept = words.first(where: { $0.text.lowercased().hasPrefix("accept") }) {
+                    TeamsToasts.click(accept.screenRect)
+                    Diagnostics.log("[meeting] Answered your call (clicked “\(accept.text)”): the avatar will step in")
+                } else {
+                    TeamsToasts.acceptVideoCallShortcut()
+                    Diagnostics.log("[meeting] Answered your call (Teams shortcut ⌘⇧A): the avatar will step in")
+                }
+            } else if let join = words.first(where: { $0.text.lowercased().hasPrefix("join") }) {
+                TeamsToasts.click(join.screenRect)
+                Diagnostics.log("[meeting] Joining the meeting you started (clicked “\(join.text)”)")
+                for _ in 0..<20 {
+                    try? await Task.sleep(for: .seconds(1))
+                    if MeetingJoiner.pressJoinNow(.teams) { Diagnostics.log("[meeting] Pressed “Join now”"); break }
+                }
+            }
+        }
+    }
+
     private func checkAvatarCamera() {
+        checkToasts()
         checkIncomingCall()
         updateMicBridge(viewers: VirtualCameraFeeder.viewers)
         guard settings.autoTakeOverMeetings, let viewers = VirtualCameraFeeder.viewers else { return }
