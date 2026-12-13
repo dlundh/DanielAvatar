@@ -285,7 +285,7 @@ final class MeetingAgent: ObservableObject {
         capture.onError = { [weak self] msg in Task { @MainActor in self?.warn("Capture stopped: \(msg)") } }
         for attempt in 0..<20 {
             do {
-                let name = try await capture.start(bundleIDs: platform.bundleIDs)
+                let name = try await capture.start(bundleIDs: platform.bundleIDs, titleHint: meeting?.title == "Ad-hoc meeting" ? "" : (meeting?.title ?? ""))
                 log("Listening to \(name).")
                 return
             } catch {

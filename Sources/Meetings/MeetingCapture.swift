@@ -37,7 +37,10 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     static func requestPermission() { CGRequestScreenCaptureAccess() }
 
-    func start(bundleIDs: [String]) async throws -> String {
+    /// Two streams: the meeting app's sound (from the whole app, whichever window plays it) and a picture of
+    /// its meeting window. Meeting apps often have several windows open (Chat, Calendar, the meeting itself), and the
+    /// meeting window can appear after joining — so the picture is re-aimed at the best window every few seconds.
+    func start(bundleIDs: [String], titleHint: String = "") async throws -> String {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
         let running = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
         guard let app = content.applications.first(where: { bundleIDs.contains($0.bundleIdentifier) && running.contains($0.bundleIdentifier) })
@@ -45,36 +48,94 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             let display = content.displays.first else {
             throw NSError(domain: "DanielAvatar", code: 10, userInfo: [NSLocalizedDescriptionKey: "The meeting app isn't running yet."])
         }
-        // Prefer the app's biggest window for the monitor view; audio comes from the whole app either way.
-        let windows = content.windows.filter { $0.owningApplication?.bundleIdentifier == app.bundleIdentifier && $0.frame.width > 300 }
-        let filter: SCContentFilter
-        if let main = windows.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) {
-            filter = SCContentFilter(desktopIndependentWindow: main)
-        } else {
-            filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+        self.bundleIDs = bundleIDs
+        self.titleHint = titleHint
+
+        // Sound: the whole app.
+        let audioConfig = SCStreamConfiguration()
+        audioConfig.capturesAudio = true
+        audioConfig.sampleRate = 48_000
+        audioConfig.channelCount = 1
+        audioConfig.excludesCurrentProcessAudio = true
+        audioConfig.width = 2
+        audioConfig.height = 2
+        audioConfig.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+        let a = SCStream(filter: SCContentFilter(display: display, including: [app], exceptingWindows: []), configuration: audioConfig, delegate: self)
+        try a.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+        try await a.startCapture()
+        stream = a
+
+        // Picture: the meeting window.
+        await aimVideo(content: content)
+        watchTask?.cancel()
+        watchTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, let c = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false) else { continue }
+                await self.aimVideo(content: c)
+            }
         }
+        return app.applicationName
+    }
+
+    private var bundleIDs: [String] = []
+    private var titleHint = ""
+    private var videoStream: SCStream?
+    private var videoWindowID: CGWindowID?
+    private var watchTask: Task<Void, Never>?
+    /// Title of the window being shown (for diagnostics).
+    private(set) var videoWindowTitle = ""
+
+    private static let notMeeting = ["chat", "calendar", "activity", "teams", "calls", "files", "apps", "onedrive", "copilot",
+                                     "communities", "assignments", "help", "settings", "zoom workplace", "home"]
+
+    /// Scores a window as "the meeting": titled like a meeting, not a Chat/Calendar view, on screen, big.
+    private func score(_ w: SCWindow) -> Double {
+        let title = (w.title ?? "").lowercased()
+        let head = title.split(separator: "|").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? title
+        var s = 0.0
+        if Self.notMeeting.contains(head) { s -= 10 }
+        if title.contains("meeting") || title.contains("call with") || title.hasPrefix("meet -") { s += 4 }
+        if !titleHint.isEmpty, title.contains(titleHint.lowercased()) { s += 5 }
+        if w.isOnScreen { s += 1 }
+        s += Double(w.frame.width * w.frame.height) / 10_000_000
+        return s
+    }
+
+    private func aimVideo(content: SCShareableContent) async {
+        let windows = content.windows.filter { bundleIDs.contains($0.owningApplication?.bundleIdentifier ?? "") && $0.frame.width > 300 && $0.frame.height > 200 }
+        guard let best = windows.max(by: { score($0) < score($1) }), best.windowID != videoWindowID else { return }
+        // Don't switch away from the current window to an equally good one.
+        if let cur = windows.first(where: { $0.windowID == videoWindowID }), score(cur) >= score(best) - 0.5 { return }
+        try? await videoStream?.stopCapture()
         let config = SCStreamConfiguration()
-        config.capturesAudio = true
-        config.sampleRate = 48_000
-        config.channelCount = 1
-        config.excludesCurrentProcessAudio = true
+        config.capturesAudio = false
         config.minimumFrameInterval = CMTime(value: 1, timescale: 6)
         config.width = 1280
         config.height = 800
         config.queueDepth = 4
         config.showsCursor = false
-
-        let s = SCStream(filter: filter, configuration: config, delegate: self)
-        try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-        try await s.startCapture()
-        stream = s
-        return app.applicationName
+        let v = SCStream(filter: SCContentFilter(desktopIndependentWindow: best), configuration: config, delegate: self)
+        do {
+            try v.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
+            try await v.startCapture()
+            videoStream = v
+            videoWindowID = best.windowID
+            videoWindowTitle = best.title ?? ""
+            Diagnostics.log("[meeting] Watching window “\(best.title ?? "untitled")”")
+        } catch {
+            Diagnostics.log("[meeting] Couldn't watch window “\(best.title ?? "")”: \(error.localizedDescription)")
+        }
     }
 
     func stop() async {
+        watchTask?.cancel()
+        watchTask = nil
         try? await stream?.stopCapture()
+        try? await videoStream?.stopCapture()
         stream = nil
+        videoStream = nil
+        videoWindowID = nil
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
@@ -92,6 +153,12 @@ final class MeetingCapture: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        if stream === videoStream {
+            // The meeting window closed or changed; the watcher picks another one.
+            videoStream = nil
+            videoWindowID = nil
+            return
+        }
         onError?(error.localizedDescription)
     }
 }
